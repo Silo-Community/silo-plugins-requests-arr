@@ -3,6 +3,7 @@ package arr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -21,12 +22,17 @@ type fakeSeason struct {
 	Monitored bool
 	Episodes  int
 	Files     int
+	// FirstAired dates the season's first episode (YYYY-MM-DD); the rest air
+	// weekly after it. Empty leaves the episodes undated.
+	FirstAired string
 }
 
 type fakeEpisode struct {
 	ID        int
 	Season    int
+	Number    int
 	Monitored bool
+	AirDate   string
 }
 
 // fakeSonarr is a small stateful Sonarr v4 for season requests: it applies
@@ -44,6 +50,12 @@ type fakeSonarr struct {
 	queue     string
 	// downloadClientConfig answers GET /api/v3/config/downloadclient.
 	downloadClientConfig string
+	// refreshPolls is how many series reads after an add still show its
+	// addOptions, the way Sonarr keeps them until its refresh, disk scan and
+	// add handling of a new series end. Until then episode reads answer
+	// empty.
+	refreshPolls int
+	addWait      time.Duration
 
 	posted       map[string]any
 	configReads  int
@@ -72,9 +84,14 @@ func (f *fakeSonarr) resetEpisodes() {
 	f.episodes = nil
 	id := 100
 	for _, s := range f.seasons {
-		for range s.Episodes {
+		first, _ := time.Parse(time.DateOnly, s.FirstAired)
+		for n := range s.Episodes {
 			id++
-			f.episodes = append(f.episodes, fakeEpisode{ID: id, Season: s.Number, Monitored: s.Monitored})
+			e := fakeEpisode{ID: id, Season: s.Number, Number: n + 1, Monitored: s.Monitored}
+			if s.FirstAired != "" {
+				e.AirDate = first.AddDate(0, 0, 7*n).Format(time.DateOnly)
+			}
+			f.episodes = append(f.episodes, e)
 		}
 	}
 }
@@ -99,12 +116,16 @@ func (f *fakeSonarr) seriesJSON() map[string]any {
 			"seasonNumber": s.Number, "monitored": s.Monitored, "statistics": f.statistics(s),
 		})
 	}
-	return map[string]any{
+	series := map[string]any{
 		"id": f.seriesID, "tvdbId": f.tvdbID, "title": "Game of Thrones", "monitored": f.monitored,
 		"seasons": seasons,
 		// Fields the plugin does not model must survive a read-modify-write.
 		"path": "/tv/Game of Thrones", "qualityProfileId": 7, "monitorNewItems": "all",
 	}
+	if f.refreshPolls > 0 {
+		series["addOptions"] = map[string]any{"searchForMissingEpisodes": false}
+	}
+	return series
 }
 
 func (f *fakeSonarr) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -153,6 +174,9 @@ func (f *fakeSonarr) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		write(map[string]any{"id": f.seriesID, "tvdbId": f.tvdbID})
 	case r.Method == http.MethodGet && f.seriesID != 0 && r.URL.Path == seriesPath:
 		write(f.seriesJSON())
+		if f.refreshPolls > 0 {
+			f.refreshPolls--
+		}
 	case r.Method == http.MethodPut && f.seriesID != 0 && r.URL.Path == seriesPath:
 		body := decode()
 		f.puts = append(f.puts, body)
@@ -186,9 +210,23 @@ func (f *fakeSonarr) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.t.Fatalf("episode read without seasonNumber: %s", r.URL.String())
 		}
 		out := []any{}
+		if f.refreshPolls > 0 {
+			write(out)
+			return
+		}
+		files := 0
+		for _, s := range f.seasons {
+			if season == strconv.Itoa(s.Number) {
+				files = s.Files
+			}
+		}
 		for _, e := range f.episodes {
 			if season == strconv.Itoa(e.Season) {
-				out = append(out, map[string]any{"id": e.ID, "seasonNumber": e.Season, "monitored": e.Monitored})
+				episode := map[string]any{"id": e.ID, "seasonNumber": e.Season, "episodeNumber": e.Number, "monitored": e.Monitored, "hasFile": e.Number <= files}
+				if e.AirDate != "" {
+					episode["airDate"] = e.AirDate
+				}
+				out = append(out, episode)
 			}
 		}
 		write(out)
@@ -242,23 +280,15 @@ func (f *fakeSonarr) seasonMonitored() map[int]bool {
 
 func (f *fakeSonarr) submit(t *testing.T, seasons []int, options map[string]any) FulfillmentResult {
 	t.Helper()
+	return f.submitRequest(t, Request{Seasons: seasons}, options)
+}
+
+// submitRequest submits req for the fake's series.
+func (f *fakeSonarr) submitRequest(t *testing.T, req Request, options map[string]any) FulfillmentResult {
+	t.Helper()
 	server := httptest.NewServer(sonarrV4(f.ServeHTTP))
 	defer server.Close()
-	qualityProfileID := 3
-	tvdbID := f.tvdbID
-	result, err := NewSonarrClient(server.Client()).SubmitSeries(context.Background(), Request{
-		MediaType: MediaTypeSeries,
-		TVDBID:    &tvdbID,
-		Title:     "Game of Thrones",
-		Seasons:   seasons,
-	}, Instance{
-		Kind:             "sonarr",
-		BaseURL:          server.URL,
-		APIKeyRef:        "sonarr-key",
-		RootFolder:       "/series",
-		QualityProfileID: &qualityProfileID,
-		Options:          options,
-	})
+	result, err := f.submitWith(server, req, options)
 	if err != nil {
 		t.Fatalf("SubmitSeries returned error: %v", err)
 	}
@@ -266,6 +296,25 @@ func (f *fakeSonarr) submit(t *testing.T, seasons []int, options map[string]any)
 		t.Fatalf("result = %+v, want Sonarr series 24", result)
 	}
 	return result
+}
+
+// submitWith submits req to the fake behind server, polling for Sonarr to
+// finish adding a new series every millisecond.
+func (f *fakeSonarr) submitWith(server *httptest.Server, req Request, options map[string]any) (FulfillmentResult, error) {
+	qualityProfileID := 3
+	tvdbID := f.tvdbID
+	req.MediaType, req.TVDBID, req.Title = MediaTypeSeries, &tvdbID, "Game of Thrones"
+	client := NewSonarrClient(server.Client())
+	client.addPoll = time.Millisecond
+	client.addWait = f.addWait
+	return client.SubmitSeries(context.Background(), req, Instance{
+		Kind:             "sonarr",
+		BaseURL:          server.URL,
+		APIKeyRef:        "sonarr-key",
+		RootFolder:       "/series",
+		QualityProfileID: &qualityProfileID,
+		Options:          options,
+	})
 }
 
 func fourSeasons() []fakeSeason {
@@ -440,11 +489,16 @@ func TestSubmitSeriesWithUnknownSeasonsFails(t *testing.T) {
 
 func checkSeasons(t *testing.T, f *fakeSonarr, seasons []int) FulfillmentStatus {
 	t.Helper()
+	return checkRequest(t, f, Request{Seasons: seasons})
+}
+
+// checkRequest checks req's status against the fake's series 24.
+func checkRequest(t *testing.T, f *fakeSonarr, req Request) FulfillmentStatus {
+	t.Helper()
 	server := httptest.NewServer(sonarrV4(f.ServeHTTP))
 	defer server.Close()
-	status, err := NewSonarrClient(server.Client()).CheckSeriesStatus(context.Background(), Request{
-		MediaType: MediaTypeSeries, ExternalID: "24", Seasons: seasons,
-	}, Instance{Kind: "sonarr", BaseURL: server.URL, APIKeyRef: "sonarr-key"})
+	req.MediaType, req.ExternalID = MediaTypeSeries, "24"
+	status, err := NewSonarrClient(server.Client()).CheckSeriesStatus(context.Background(), req, Instance{Kind: "sonarr", BaseURL: server.URL, APIKeyRef: "sonarr-key"})
 	if err != nil {
 		t.Fatalf("CheckSeriesStatus: %v", err)
 	}
@@ -581,5 +635,284 @@ func TestCheckSeriesStatusReportsProgressForRequestedSeasons(t *testing.T) {
 				t.Fatalf("estimated completion = %v, want %v", got.EstimatedCompletion, eta)
 			}
 		})
+	}
+}
+
+// splitCour is a series TMDB files as one 24-episode season and Sonarr as two
+// 12-episode seasons, the way DAN DA DAN is.
+func splitCour(t *testing.T, exists bool) *fakeSonarr {
+	return newFakeSonarr(t, exists,
+		fakeSeason{Number: 0, Episodes: 2, FirstAired: "2024-09-01"},
+		fakeSeason{Number: 1, Episodes: 12, FirstAired: "2024-10-04"},
+		fakeSeason{Number: 2, Episodes: 12, FirstAired: "2025-07-04"},
+		fakeSeason{Number: 3, Episodes: 12, FirstAired: "2027-01-08"},
+	)
+}
+
+// tmdbSeasonOne is a request for TMDB's season 1: 24 episodes from
+// 2024-10-03, a day before Sonarr dates the first one, as when the two sit
+// in different time zones.
+var tmdbSeasonOne = Request{Seasons: []int{1}, SeasonDetails: []SeasonDetail{{Number: 1, FirstAirDate: "2024-10-03", EpisodeCount: 24}}}
+
+// A season request with TMDB's air dates and episode counts gets the same
+// episodes on Sonarr when Sonarr numbers the seasons differently, for a new
+// series and one Sonarr already has. A new series lists no episodes until
+// Sonarr's refresh ends, so it is added with nothing monitored and the
+// seasons are monitored and searched once the episodes appear.
+func TestSubmitSeriesMatchesSeasonsByAirDate(t *testing.T) {
+	for _, exists := range []bool{false, true} {
+		f := splitCour(t, exists)
+		if !exists {
+			f.refreshPolls = 2
+		}
+		f.submitRequest(t, tmdbSeasonOne, map[string]any{"search_on_add": true})
+
+		want := map[int]bool{0: false, 1: true, 2: true, 3: false}
+		if got := f.seasonMonitored(); !maps.Equal(got, want) {
+			t.Fatalf("exists %v: monitored seasons = %v, want %v", exists, got, want)
+		}
+		if got := f.searchedSeasons(); !slices.Equal(got, []int{1, 2}) {
+			t.Fatalf("exists %v: searched seasons = %v, want [1 2]", exists, got)
+		}
+		if !exists && f.posted["addOptions"].(map[string]any)["searchForMissingEpisodes"] != false {
+			t.Fatalf("add searched before the seasons were known: %v", f.posted["addOptions"])
+		}
+	}
+}
+
+// Without usable details (no date, no count, or no matching episodes) a
+// season is matched by number, as before.
+func TestSubmitSeriesFallsBackToSeasonNumbers(t *testing.T) {
+	for name, detail := range map[string]SeasonDetail{
+		"no date":     {Number: 2, EpisodeCount: 12},
+		"no count":    {Number: 2, FirstAirDate: "2025-07-04"},
+		"not on file": {Number: 2, FirstAirDate: "2030-01-01", EpisodeCount: 12},
+	} {
+		f := splitCour(t, true)
+		f.submitRequest(t, Request{Seasons: []int{2}, SeasonDetails: []SeasonDetail{detail}}, nil)
+		if got := f.seasonMonitored(); !maps.Equal(got, map[int]bool{0: false, 1: false, 2: true, 3: false}) {
+			t.Fatalf("%s: monitored seasons = %v, want only 2", name, got)
+		}
+	}
+}
+
+// Completion of a season request matched by air date counts the Sonarr
+// seasons it maps to.
+func TestCheckSeriesStatusMatchesSeasonsByAirDate(t *testing.T) {
+	f := splitCour(t, true)
+	f.seasons[1].Monitored, f.seasons[1].Files = true, 12
+	f.seasons[2].Monitored, f.seasons[2].Files = true, 5
+	f.resetEpisodes()
+	if got := checkRequest(t, f, tmdbSeasonOne); got.Status != StatusQueued {
+		t.Fatalf("status = %+v, want queued while Sonarr season 2 is missing episodes", got)
+	}
+	f.seasons[2].Files = 12
+	if got := checkRequest(t, f, tmdbSeasonOne); got.Status != StatusCompleted {
+		t.Fatalf("status = %+v, want completed", got)
+	}
+}
+
+// A 60-episode TMDB season spans two complete Sonarr seasons and half
+// of a third. A smaller split can consist of just one or two episodes.
+func TestSubmitSeriesPartialSeason(t *testing.T) {
+	for _, count := range []int{49, 50, 60} {
+		f := newFakeSonarr(t, false,
+			fakeSeason{Number: 1, Episodes: 24, FirstAired: "2020-01-01"},
+			fakeSeason{Number: 2, Episodes: 24, FirstAired: "2021-01-01"},
+			fakeSeason{Number: 3, Episodes: 24, FirstAired: "2022-01-01"},
+		)
+		req := Request{Seasons: []int{1}, SeasonDetails: []SeasonDetail{{Number: 1, FirstAirDate: "2020-01-01", EpisodeCount: count}}}
+		f.submitRequest(t, req, nil)
+		if got := f.seasonMonitored(); !maps.Equal(got, map[int]bool{1: true, 2: true, 3: false}) {
+			t.Errorf("request for %d episodes enabled whole seasons %v", count, got)
+		}
+		var want []int
+		for i, e := range f.episodes {
+			if e.Monitored != (i < count) {
+				t.Errorf("request for %d episodes: episode %d monitored = %v", count, i+1, e.Monitored)
+				break
+			}
+			if e.Season == 3 && i < count {
+				want = append(want, e.ID)
+			}
+		}
+		if len(f.commands) != 3 || f.commands[0]["seasonNumber"] != float64(1) || f.commands[1]["seasonNumber"] != float64(2) || f.commands[2]["name"] != "EpisodeSearch" {
+			t.Errorf("request for %d episodes: searches = %v", count, f.commands)
+			continue
+		}
+		if got := episodeIDs(f.commands[2]); !slices.Equal(got, want) {
+			t.Fatalf("episode search = %v, want %v", got, want)
+		}
+	}
+}
+
+func episodeIDs(command map[string]any) []int {
+	var ids []int
+	for _, id := range command["episodeIds"].([]any) {
+		ids = append(ids, int(id.(float64)))
+	}
+	return ids
+}
+
+// The middle of an existing Sonarr season can be a complete TMDB season.
+// Preserve earlier monitoring and don't search again for files on disk.
+func TestSubmitSeriesPartialSeasonAlreadyTracked(t *testing.T) {
+	f := newFakeSonarr(t, true, fakeSeason{Number: 1, Episodes: 5, Files: 2, FirstAired: "2020-01-01"})
+	f.episodes[0].Monitored = true
+	req := Request{Seasons: []int{2}, SeasonDetails: []SeasonDetail{{Number: 2, FirstAirDate: "2020-01-08", EpisodeCount: 2}}}
+	f.submitRequest(t, req, map[string]any{"search_on_add": false})
+	if !f.episodes[0].Monitored || len(f.monitorCalls) != 1 || !slices.Equal(f.monitorCalls[0], []int{102, 103}) || len(f.commands) != 0 {
+		t.Fatalf("episodes = %v, monitor calls = %v, searches = %v", f.episodes, f.monitorCalls, f.commands)
+	}
+	f.submitRequest(t, req, nil)
+	if len(f.monitorCalls) != 1 || len(f.commands) != 1 || f.commands[0]["name"] != "EpisodeSearch" || !slices.Equal(episodeIDs(f.commands[0]), []int{103}) {
+		t.Fatalf("monitor calls = %v, searches = %v, want only episode 103 searched", f.monitorCalls, f.commands)
+	}
+}
+
+// Two requested seasons share one Sonarr season. Their overlapping dates
+// must not duplicate an ID or enable the last, undated episode.
+func TestSubmitSeriesOverlappingPartialSeasons(t *testing.T) {
+	f := newFakeSonarr(t, true, fakeSeason{Number: 1, Episodes: 5, FirstAired: "2020-01-01"})
+	f.episodes[4].AirDate = ""
+	req := Request{Seasons: []int{1, 2}, SeasonDetails: []SeasonDetail{
+		{Number: 1, FirstAirDate: "2020-01-01", EpisodeCount: 3},
+		{Number: 2, FirstAirDate: "2020-01-15", EpisodeCount: 2},
+	}}
+	f.submitRequest(t, req, nil)
+	want := []int{101, 102, 103, 104}
+	if f.seasons[0].Monitored || len(f.monitorCalls) != 1 || !slices.Equal(f.monitorCalls[0], want) {
+		t.Fatalf("monitor calls = %v, want only %v", f.monitorCalls, want)
+	}
+	if len(f.commands) != 1 || f.commands[0]["name"] != "EpisodeSearch" || !slices.Equal(episodeIDs(f.commands[0]), want) {
+		t.Fatalf("searches = %v, want one search for %v", f.commands, want)
+	}
+}
+
+func TestCheckSeriesStatusPartialSeason(t *testing.T) {
+	f := newFakeSonarr(t, true, fakeSeason{Number: 1, Monitored: true, Episodes: 5, Files: 2, FirstAired: "2020-01-01"})
+	req := Request{Seasons: []int{2}, SeasonDetails: []SeasonDetail{{Number: 2, FirstAirDate: "2020-01-08", EpisodeCount: 2}}}
+	f.downloadClientConfig = `{"autoRedownloadFailed":false}`
+	f.queue = `[{"episodeId":104,"seasonNumber":1,"status":"failed"},
+		{"episodeId":103,"seasonNumber":1,"status":"downloading","size":100,"sizeleft":30}]`
+	if got := checkRequest(t, f, req); got.Status != StatusDownloading || got.Progress == nil || got.Progress.BytesLeft != 30 {
+		t.Errorf("progress = %+v, want only episode 103", got)
+	}
+	f.queue = `[{"episodeId":104,"seasonNumber":1,"status":"failed"}]`
+	if got := checkRequest(t, f, req); got.Status != StatusQueued {
+		t.Errorf("missing episode 103: got %+v, want queued", got)
+	}
+	f.seasons[0].Files = 3
+	if got := checkRequest(t, f, req); got.Status != StatusCompleted {
+		t.Errorf("episodes 102 and 103 imported: got %+v, want completed", got)
+	}
+	f.queue = `[{"episodeId":103,"seasonNumber":1,"status":"failed"}]`
+	if got := checkRequest(t, f, req); got.Status != StatusFailed {
+		t.Errorf("selected episode failed: got %+v", got)
+	}
+}
+
+// When Sonarr has not finished adding a new series within the wait, the
+// submission fails rather than guessing by number, and the host's retry
+// finds the series and matches it by air date.
+func TestSubmitSeriesRetriesWhenSonarrIsStillAddingTheSeries(t *testing.T) {
+	f := splitCour(t, false)
+	f.refreshPolls = 1 << 20
+	f.addWait = 50 * time.Millisecond
+	server := httptest.NewServer(sonarrV4(f.ServeHTTP))
+	_, err := f.submitWith(server, tmdbSeasonOne, map[string]any{"search_on_add": true})
+	server.Close() // Wait for the last canceled poll before changing refreshPolls.
+	if !errors.Is(err, ErrStillAdding) {
+		t.Fatalf("SubmitSeries error = %v, want ErrStillAdding", err)
+	}
+	if got := f.seasonMonitored(); !maps.Equal(got, map[int]bool{0: false, 1: false, 2: false, 3: false}) {
+		t.Fatalf("monitored seasons = %v after the failed wait, want none", got)
+	}
+	f.refreshPolls, f.addWait = 0, 0
+	f.submitRequest(t, tmdbSeasonOne, map[string]any{"search_on_add": true})
+	if got := f.seasonMonitored(); !maps.Equal(got, map[int]bool{0: false, 1: true, 2: true, 3: false}) {
+		t.Fatalf("monitored seasons = %v after the retry, want 1 and 2", got)
+	}
+}
+
+// A series Sonarr is still adding when the request arrives (a retry, or a
+// lost add response) is matched only once Sonarr has finished adding it.
+func TestSubmitSeriesWaitsForASeriesSonarrIsStillAdding(t *testing.T) {
+	f := splitCour(t, true)
+	f.refreshPolls = 2
+	f.submitRequest(t, tmdbSeasonOne, map[string]any{"search_on_add": true})
+	if got := f.seasonMonitored(); !maps.Equal(got, map[int]bool{0: false, 1: true, 2: true, 3: false}) {
+		t.Fatalf("monitored seasons = %v, want 1 and 2", got)
+	}
+}
+
+func TestSubmitSeriesMatchesPremiere(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		want    int
+		seasons []fakeSeason
+	}{
+		{"previous finale yesterday", 2, []fakeSeason{
+			{Number: 1, Episodes: 2, FirstAired: "2024-01-02"},
+			{Number: 2, Episodes: 2, FirstAired: "2024-01-10"},
+		}},
+		{"premiere a day early", 3, []fakeSeason{
+			{Number: 2, Episodes: 2, FirstAired: "2023-01-01"},
+			{Number: 3, Episodes: 2, FirstAired: "2024-01-09"},
+		}},
+		{"undated season before another premiere", 2, []fakeSeason{
+			{Number: 2, Episodes: 2},
+			{Number: 3, Episodes: 2, FirstAired: "2025-01-10"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeSonarr(t, true, tc.seasons...)
+			f.submitRequest(t, Request{Seasons: []int{2}, SeasonDetails: []SeasonDetail{
+				{Number: 2, FirstAirDate: "2024-01-10", EpisodeCount: 2},
+			}}, nil)
+			if got := f.searchedSeasons(); !slices.Equal(got, []int{tc.want}) {
+				t.Fatalf("searched seasons = %v, want [%d]", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSubmitSeriesRecoversDatedAdd(t *testing.T) {
+	for _, failure := range []string{"missing ID", "temporary refresh error", "temporary episode error"} {
+		t.Run(failure, func(t *testing.T) {
+			f := splitCour(t, false)
+			failed := false
+			server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+				if failure == "missing ID" && r.Method == http.MethodPost && r.URL.Path == "/api/v3/series" {
+					f.ServeHTTP(httptest.NewRecorder(), r)
+					w.WriteHeader(http.StatusCreated)
+					return
+				}
+				if !failed && f.seriesID != 0 && r.Method == http.MethodGet && (failure != "temporary episode error" || r.URL.Path == "/api/v3/episode") {
+					failed = true
+					http.Error(w, "refreshing", http.StatusServiceUnavailable)
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			result, err := f.submitWith(server, tmdbSeasonOne, nil)
+			if errors.Is(err, ErrStillAdding) {
+				result, err = f.submitWith(server, tmdbSeasonOne, nil)
+			}
+			if err != nil || result.ExternalID != "24" || !slices.Equal(f.searchedSeasons(), []int{1, 2}) {
+				t.Fatalf("result = %+v, err = %v, searched = %v", result, err, f.commands)
+			}
+		})
+	}
+}
+
+func TestCheckSeriesStatusDetectsUnmonitoredSplit(t *testing.T) {
+	f := splitCour(t, true)
+	f.seasons[1].Monitored, f.seasons[1].Files = true, 12
+	// Sonarr listed the second half only after submission, leaving it unmonitored.
+	f.resetEpisodes()
+	if got := checkRequest(t, f, tmdbSeasonOne); got.Status != StatusFailed {
+		t.Fatalf("status = %+v, want a failed target an admin can retry", got)
 	}
 }

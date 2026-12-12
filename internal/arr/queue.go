@@ -9,9 +9,10 @@ import (
 )
 
 type QueueResource struct {
-	ID       int `json:"id,omitempty"`
-	MovieID  int `json:"movieId,omitempty"`
-	SeriesID int `json:"seriesId,omitempty"`
+	ID        int `json:"id,omitempty"`
+	MovieID   int `json:"movieId,omitempty"`
+	SeriesID  int `json:"seriesId,omitempty"`
+	EpisodeID int `json:"episodeId,omitempty"`
 	// SeasonNumber is the Sonarr season the download belongs to; nil when
 	// the server does not report one.
 	SeasonNumber          *int   `json:"seasonNumber,omitempty"`

@@ -16,15 +16,33 @@ The plugin declares `supports_seasons`, so Silo can send it a series request
 that names seasons, including a request for the seasons a series in the
 library is missing.
 
-- A new series is added with only the requested seasons monitored, and the
-  add-time search covers only them. Seasons Sonarr learns of later stay
-  unmonitored.
-- A series Sonarr already has keeps its other seasons as they are. The
-  requested seasons, and every episode in them, are monitored and searched.
-- A repeated request changes nothing more, and does not search a season whose
-  aired episodes are all on disk.
-- A request counts as complete when the aired, monitored episodes of its
-  seasons are on disk; downloads for other seasons do not affect it.
+Silo uses TMDB season numbers. Sonarr sometimes splits one TMDB season
+across several seasons or groups several into one.
+
+When Silo supplies a first air date and episode count, the plugin looks for
+the premiere on that date, then the following day, then the previous day
+if that episode starts a Sonarr season. Without a match or both pieces of
+information, it uses the season number. Specials always use season 0.
+
+Starting at the premiere, the plugin counts the requested number of
+regular episodes in air date order. It uses a season search when the
+request covers a full Sonarr season. For part of a season, it monitors
+only the matched episodes and searches for those still missing. For
+example, if a 60-episode request spans three Sonarr seasons of 24 episodes,
+the plugin selects the first two seasons and the first 12 episodes of
+the third. People still request seasons in Silo.
+
+- For a new series, the plugin leaves future seasons unmonitored. When
+  matching by date, it waits up to 20 seconds for Sonarr to finish adding
+  the series before it sets monitoring and runs any searches.
+- If Sonarr is still adding the series and no target succeeded, Silo can
+  retry the submission. When another quality already succeeded, an admin
+  may need to retry the failed quality.
+- Existing series keep their other monitoring settings. The plugin skips
+  searches for complete seasons and honors the connection's search setting.
+- Only the selected seasons and episodes count toward progress and completion.
+  If Sonarr later lists a missing, aired episode that it isn't monitoring,
+  the plugin flags the target for an admin to retry.
 
 The connection's Monitor policy applies only to whole-series requests. Radarr
 ignores seasons.
@@ -39,7 +57,7 @@ same queue the plugin already checks for the request's status, so it needs no
 settings.
 
 - A season pack counts once, although Sonarr lists it under every episode.
-- A season request counts only the downloads for its seasons.
+- A season request counts only downloads for the selected seasons and episodes.
 - While any of a request's downloads has no known size yet, the size and bytes
   left are reported as 0, so Silo shows no percentage rather than an
   overstated one.
@@ -62,8 +80,8 @@ Clients > Failed Download Handling) to decide what Silo should do.
   transient error never fails a request.
 
 The setting is read only while a request has a failed download, so other
-status checks cost no extra call. A season request looks only at the
-downloads for its seasons.
+status checks cost no extra call. A season request only considers failures
+for the selected seasons and episodes.
 
 ## Metadata language (Sonarr v5)
 

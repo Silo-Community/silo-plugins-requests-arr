@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -44,6 +45,11 @@ func descriptorToRequest(d *pluginv1.RequestDescriptor) arr.Request {
 	}
 	if r.MediaType == arr.MediaTypeSeries {
 		r.Seasons = requestedSeasons(d.GetSeasons())
+		for _, s := range d.GetSeasonDetails() {
+			r.SeasonDetails = append(r.SeasonDetails, arr.SeasonDetail{
+				Number: int(s.GetNumber()), FirstAirDate: s.GetFirstAirDate(), EpisodeCount: int(s.GetEpisodeCount()),
+			})
+		}
 	}
 	return r
 }
@@ -93,9 +99,14 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 	}
 
 	var targets []*pluginv1.FulfillmentTarget
+	var pending error
+	var queued bool
 	for _, pt := range planned {
 		resolved := arr.ResolveInstance(pt)
 		result, err := submit(ctx, r, resolved)
+		if errors.Is(err, arr.ErrStillAdding) {
+			pending = err
+		}
 		t := &pluginv1.FulfillmentTarget{
 			Quality:      pt.Quality,
 			ConnectionId: resolved.ID,
@@ -104,11 +115,17 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 			t.Status = string(arr.StatusFailed)
 			t.Message = err.Error()
 		} else {
+			queued = true
 			t.Status = string(arr.StatusQueued)
 			t.ExternalId = result.ExternalID
 			t.ExternalStatus = result.ExternalStatus
 		}
 		targets = append(targets, t)
+	}
+	// Silo retries a failed call as a unit. Once any target succeeded,
+	// keep its ID and report the other tier separately, as routed calls do.
+	if pending != nil && !queued {
+		return nil, status.Error(codes.Unavailable, pending.Error())
 	}
 	return &pluginv1.FulfillResponse{Targets: targets}, nil
 }
