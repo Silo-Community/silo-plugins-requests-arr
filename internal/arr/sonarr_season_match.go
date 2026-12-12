@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -16,10 +17,9 @@ import (
 // Season requests name seasons as the host numbers them (TMDB), and Sonarr
 // numbers some series differently: TMDB's one 24-episode season of DAN DA
 // DAN is Sonarr's seasons 1 and 2. When the host sends a season's first air
-// date and episode count, the plugin finds the same episodes on Sonarr by
-// air date and works on the Sonarr seasons that hold them. A season without
-// a date or count, or whose episodes Sonarr does not list, is matched by
-// number, as before.
+// date and episode count, the plugin selects the corresponding episodes
+// in air date order. Without usable details or a matching premiere, it
+// falls back to the season number.
 
 const (
 	defaultAddPoll = time.Second
@@ -57,19 +57,21 @@ func firstAired(d SeasonDetail) (time.Time, bool) {
 	return first, err == nil
 }
 
-// laterSeasonEpisodes is how many of a requested season's episodes a later
-// Sonarr season must hold to count: one or two are TMDB and Sonarr
-// disagreeing on a count or a date, not a split.
-const laterSeasonEpisodes = 3
+// A Sonarr season is safe to monitor as a unit only when the request
+// covers every episode in it. Partial matches use Sonarr episode IDs.
+type seasonSelection struct {
+	whole   []int
+	partial map[int]bool
+}
 
-// matchSeasons maps the requested seasons to the Sonarr seasons holding the
-// same episodes. A requested season is the first EpisodeCount regular
-// episodes, in airing order, that air on or after its first air date. The
-// Sonarr season holding the first of them always counts; a later one when it
-// holds at least laterSeasonEpisodes of them.
-func matchSeasons(episodes []episodeResource, req Request) []int {
+// Combine all requested seasons before deciding whether any Sonarr season
+// is fully covered. Undated episodes count toward its size but cannot be
+// picked by date.
+func matchSeasons(episodes []episodeResource, req Request) seasonSelection {
 	var aired []episodeResource
+	total := make(map[int]int)
 	for _, e := range episodes {
+		total[e.SeasonNumber]++
 		if e.SeasonNumber > 0 && e.AirDate != "" {
 			aired = append(aired, e)
 		}
@@ -78,37 +80,42 @@ func matchSeasons(episodes []episodeResource, req Request) []int {
 		return cmp.Or(cmp.Compare(a.AirDate, b.AirDate), cmp.Compare(a.SeasonNumber, b.SeasonNumber),
 			cmp.Compare(a.EpisodeNumber, b.EpisodeNumber))
 	})
-	var out []int
+
+	var out seasonSelection
+	matched := make(map[int]map[int]bool)
 	for _, number := range req.Seasons {
 		i := slices.IndexFunc(req.SeasonDetails, func(d SeasonDetail) bool { return d.Number == number })
-		var first time.Time
-		ok := i >= 0
-		if ok {
-			first, ok = firstAired(req.SeasonDetails[i])
-		}
-		if !ok {
-			out = append(out, number)
-			continue
-		}
-		d := req.SeasonDetails[i]
-		start := premiereIndex(aired, first)
-		if start < 0 {
-			out = append(out, number)
-			continue
-		}
-		firstSeason := aired[start].SeasonNumber
-		matched := map[int]int{}
-		for _, e := range aired[start : start+min(d.EpisodeCount, len(aired)-start)] {
-			matched[e.SeasonNumber]++
-		}
-		for season, n := range matched {
-			if season == firstSeason || n >= laterSeasonEpisodes {
-				out = append(out, season)
+		start := -1
+		if i >= 0 {
+			if first, ok := firstAired(req.SeasonDetails[i]); ok {
+				start = premiereIndex(aired, first)
 			}
 		}
+		if start < 0 {
+			out.whole = append(out.whole, number)
+			continue
+		}
+		count := min(req.SeasonDetails[i].EpisodeCount, len(aired)-start)
+		for _, e := range aired[start : start+count] {
+			if matched[e.SeasonNumber] == nil {
+				matched[e.SeasonNumber] = make(map[int]bool)
+			}
+			matched[e.SeasonNumber][e.ID] = true
+		}
 	}
-	slices.Sort(out)
-	return slices.Compact(out)
+	out.partial = make(map[int]bool)
+	for season, ids := range matched {
+		if slices.Contains(out.whole, season) {
+			continue // A season matched by number already covers these IDs.
+		}
+		if len(ids) == total[season] {
+			out.whole = append(out.whole, season)
+		} else {
+			maps.Copy(out.partial, ids)
+		}
+	}
+	slices.Sort(out.whole)
+	return out
 }
 
 // Prefer an exact date. A time zone can move the premiere by one day,

@@ -141,9 +141,8 @@ func (c *SonarrClient) ListSeriesIntegrationOptions(ctx context.Context, integra
 // monitor policy and adopts an existing series as it is. A request that names
 // seasons acquires only those: a new series is added with only the requested
 // seasons monitored (with TMDB air dates, it is added with none and the
-// matched seasons are monitored once Sonarr has finished adding it; see
-// sonarr_season_match.go), and an existing one has the requested seasons monitored
-// and searched while its other seasons are left as they are. The requested
+// matched seasons or episodes are monitored once Sonarr finishes adding
+// it). An existing series keeps its other monitoring settings. The requested
 // seasons replace the monitor policy, which would otherwise pick seasons of
 // its own. Repeating a request converges: seasons already monitored stay so,
 // and a season with every aired episode on disk is not searched again.
@@ -294,7 +293,7 @@ func (c *SonarrClient) adoptSeries(ctx context.Context, client *httpclient.Clien
 	if len(req.Seasons) == 0 {
 		return resultFromSeries(existing), nil
 	}
-	seasons := req.Seasons
+	selection := seasonSelection{whole: req.Seasons}
 	var episodes []episodeResource
 	if datedSeasons(req) {
 		added, err := c.waitUntilAdded(ctx, client, existing.ID)
@@ -308,19 +307,18 @@ func (c *SonarrClient) adoptSeries(ctx context.Context, client *httpclient.Clien
 		if err != nil {
 			return FulfillmentResult{}, err
 		}
-		seasons = matchSeasons(episodes, req)
+		selection = matchSeasons(episodes, req)
 	}
-	if err := c.addSeasons(ctx, client, existing.ID, seasons, episodes, searchOnAdd(integration)); err != nil {
+	if err := c.addSeasons(ctx, client, existing.ID, selection, episodes, searchOnAdd(integration)); err != nil {
 		return FulfillmentResult{}, err
 	}
 	return resultFromSeries(existing), nil
 }
 
-// addSeasons monitors the requested seasons of an existing series, every
-// episode in them included, and searches those seasons when search is set. It
-// never unmonitors anything. The series is read and written back whole, so
-// fields this client does not model survive the update.
-func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client, seriesID int, requested []int, episodes []episodeResource, search bool) error {
+// Enable whole seasons through the series flags. A change to a season flag
+// affects every episode, so leave the flag alone for partial matches.
+func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client, seriesID int, selection seasonSelection, episodes []episodeResource, search bool) error {
+	requested := selection.whole
 	path := "/api/v3/series/" + strconv.Itoa(seriesID)
 	var raw map[string]any
 	if err := client.GetJSON(ctx, path, &raw); err != nil {
@@ -335,7 +333,7 @@ func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client
 	}
 
 	changed := !current.Monitored
-	known := false
+	known := len(selection.partial) > 0
 	var toSearch []int
 	for _, season := range current.Seasons {
 		if !slices.Contains(requested, season.SeasonNumber) {
@@ -353,6 +351,22 @@ func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client
 	}
 	if !known {
 		return noRequestedSeasonError(requested)
+	}
+
+	var monitorIDs, searchIDs []int
+	for _, e := range episodes {
+		if !selection.partial[e.ID] {
+			continue
+		}
+		if e.ID <= 0 {
+			return fmt.Errorf("sonarr: missing episode ID in season %d", e.SeasonNumber)
+		}
+		if !e.Monitored {
+			monitorIDs = append(monitorIDs, e.ID)
+		}
+		if !e.HasFile {
+			searchIDs = append(searchIDs, e.ID)
+		}
 	}
 
 	if changed {
@@ -377,7 +391,7 @@ func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client
 	// A season already monitored can still hold unmonitored episodes (a
 	// "future" or "recent" policy leaves the aired ones off), which Sonarr
 	// would neither search nor count. Monitor them too.
-	if err := c.monitorSeasonEpisodes(ctx, client, seriesID, requested, episodes); err != nil {
+	if err := c.monitorSeasonEpisodes(ctx, client, seriesID, requested, episodes, monitorIDs); err != nil {
 		return err
 	}
 
@@ -389,6 +403,10 @@ func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client
 		if err := client.PostJSON(ctx, "/api/v3/command", command, nil); err != nil {
 			return err
 		}
+	}
+	if len(searchIDs) > 0 {
+		command := map[string]any{"name": "EpisodeSearch", "episodeIds": searchIDs}
+		return client.PostJSON(ctx, "/api/v3/command", command, nil)
 	}
 	return nil
 }
@@ -410,11 +428,10 @@ func (e episodeResource) aired(now time.Time) bool {
 	return e.AirDate != "" && e.AirDate < now.Format(time.DateOnly)
 }
 
-// monitorSeasonEpisodes monitors the unmonitored episodes of the requested
-// seasons. It reads one season at a time: the whole episode list of a series
-// with 1,000+ episodes is too large to read in one response.
-func (c *SonarrClient) monitorSeasonEpisodes(ctx context.Context, client *httpclient.Client, seriesID int, requested []int, snapshot []episodeResource) error {
-	var ids []int
+// Add missing whole-season monitoring to the partial episode IDs and
+// apply both in one update. Read one season at a time when the matching
+// snapshot is unavailable or stale.
+func (c *SonarrClient) monitorSeasonEpisodes(ctx context.Context, client *httpclient.Client, seriesID int, requested []int, snapshot []episodeResource, ids []int) error {
 	for _, episode := range snapshot {
 		if !episode.Monitored && slices.Contains(requested, episode.SeasonNumber) {
 			ids = append(ids, episode.ID)
@@ -503,9 +520,10 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 	}
 
 	var series *seriesStatusResource
+	selection := seasonSelection{whole: req.Seasons}
 	var episodes []episodeResource
 	if datedSeasons(req) {
-		// Count the Sonarr seasons that hold the requested episodes.
+		// Resolve the same seasons and episode IDs used for submission.
 		read, err := c.seriesByID(ctx, client, seriesID)
 		if isNotFound(err) {
 			return removedStatus("sonarr", seriesID, "series"), nil
@@ -518,24 +536,24 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 		if err != nil {
 			return FulfillmentStatus{}, err
 		}
-		req.Seasons = matchSeasons(episodes, req)
+		selection = matchSeasons(episodes, req)
 	}
 	queues, err := c.queueDetails(ctx, client, seriesID)
 	if err != nil {
 		return FulfillmentStatus{}, err
 	}
 	if len(req.Seasons) > 0 {
-		// Downloads for seasons the request did not ask for are not its
-		// progress, and their failure is not its failure.
 		queues = slices.DeleteFunc(queues, func(q QueueResource) bool {
-			if q.SeasonNumber == nil {
-				// Sonarr v5 lists a release it is holding back once, with no
-				// season, so it cannot be tied to the request; counting it
-				// would keep a finished season queued behind another season's
-				// delay.
-				return heldRelease(q)
+			if selection.partial[q.EpisodeID] {
+				return false
 			}
-			return !slices.Contains(req.Seasons, *q.SeasonNumber)
+			if q.SeasonNumber != nil {
+				return !slices.Contains(selection.whole, *q.SeasonNumber)
+			}
+			// Sonarr normally supplies episode and season together. A held
+			// release without either cannot be attributed to this request.
+			// A partial match always needs an episode ID.
+			return len(selection.partial) > 0 || heldRelease(q)
 		})
 	}
 	// Imported episodes leave Sonarr's queue, so an empty queue alone cannot say
@@ -560,18 +578,25 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 		if len(req.Seasons) > 0 {
 			stats = seriesStatisticsSubset{}
 			for _, season := range series.Seasons {
-				if season.Statistics != nil && slices.Contains(req.Seasons, season.SeasonNumber) {
+				if season.Statistics != nil && slices.Contains(selection.whole, season.SeasonNumber) {
 					stats.EpisodeCount += season.Statistics.EpisodeCount
 					stats.EpisodeFileCount += season.Statistics.EpisodeFileCount
 				}
 			}
 		}
-		// A split can appear after submission. Sonarr excludes missing,
-		// unmonitored episodes from its totals, so the first half alone
-		// could otherwise look complete. Let an admin retry the request.
+		// Sonarr's season totals include unrelated episodes for a partial
+		// match and omit unmonitored missing episodes for a newly listed
+		// split. Count partial matches directly and flag gaps for retry.
 		now := time.Now().UTC()
 		for _, e := range episodes {
-			if !e.Monitored && !e.HasFile && e.aired(now) && slices.Contains(req.Seasons, e.SeasonNumber) {
+			partial := selection.partial[e.ID]
+			if !partial && !slices.Contains(selection.whole, e.SeasonNumber) {
+				continue
+			}
+			if !e.HasFile && !e.aired(now) {
+				continue
+			}
+			if !e.Monitored && !e.HasFile {
 				return FulfillmentStatus{
 					Status:          StatusFailed,
 					IntegrationKind: "sonarr",
@@ -579,6 +604,12 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 					ExternalStatus:  "unmonitored",
 					Message:         fmt.Sprintf("Sonarr has unmonitored missing episodes in season %d. Retry the request to monitor them.", e.SeasonNumber),
 				}, nil
+			}
+			if partial {
+				stats.EpisodeCount++
+				if e.HasFile {
+					stats.EpisodeFileCount++
+				}
 			}
 		}
 		if stats.complete() {

@@ -214,9 +214,15 @@ func (f *fakeSonarr) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			write(out)
 			return
 		}
+		files := 0
+		for _, s := range f.seasons {
+			if season == strconv.Itoa(s.Number) {
+				files = s.Files
+			}
+		}
 		for _, e := range f.episodes {
 			if season == strconv.Itoa(e.Season) {
-				episode := map[string]any{"id": e.ID, "seasonNumber": e.Season, "episodeNumber": e.Number, "monitored": e.Monitored}
+				episode := map[string]any{"id": e.ID, "seasonNumber": e.Season, "episodeNumber": e.Number, "monitored": e.Monitored, "hasFile": e.Number <= files}
 				if e.AirDate != "" {
 					episode["airDate"] = e.AirDate
 				}
@@ -706,19 +712,103 @@ func TestCheckSeriesStatusMatchesSeasonsByAirDate(t *testing.T) {
 	}
 }
 
-// A season is matched to the Sonarr seasons that hold a real share of its
-// episodes: one extra TMDB episode, or a premiere Sonarr dates a week
-// earlier, does not pull in the whole next Sonarr season.
-func TestSubmitSeriesKeepsSmallMismatchesInsideTheSeason(t *testing.T) {
-	for name, detail := range map[string]SeasonDetail{
-		"one episode more":      {Number: 1, FirstAirDate: "2024-10-04", EpisodeCount: 13},
-		"premiere a week later": {Number: 1, FirstAirDate: "2024-10-11", EpisodeCount: 12},
-	} {
-		f := splitCour(t, true)
-		f.submitRequest(t, Request{Seasons: []int{1}, SeasonDetails: []SeasonDetail{detail}}, nil)
-		if got := f.seasonMonitored(); !maps.Equal(got, map[int]bool{0: false, 1: true, 2: false, 3: false}) {
-			t.Fatalf("%s: monitored seasons = %v, want only 1", name, got)
+// A 60-episode TMDB season spans two complete Sonarr seasons and half
+// of a third. A smaller split can consist of just one or two episodes.
+func TestSubmitSeriesPartialSeason(t *testing.T) {
+	for _, count := range []int{49, 50, 60} {
+		f := newFakeSonarr(t, false,
+			fakeSeason{Number: 1, Episodes: 24, FirstAired: "2020-01-01"},
+			fakeSeason{Number: 2, Episodes: 24, FirstAired: "2021-01-01"},
+			fakeSeason{Number: 3, Episodes: 24, FirstAired: "2022-01-01"},
+		)
+		req := Request{Seasons: []int{1}, SeasonDetails: []SeasonDetail{{Number: 1, FirstAirDate: "2020-01-01", EpisodeCount: count}}}
+		f.submitRequest(t, req, nil)
+		if got := f.seasonMonitored(); !maps.Equal(got, map[int]bool{1: true, 2: true, 3: false}) {
+			t.Errorf("request for %d episodes enabled whole seasons %v", count, got)
 		}
+		var want []int
+		for i, e := range f.episodes {
+			if e.Monitored != (i < count) {
+				t.Errorf("request for %d episodes: episode %d monitored = %v", count, i+1, e.Monitored)
+				break
+			}
+			if e.Season == 3 && i < count {
+				want = append(want, e.ID)
+			}
+		}
+		if len(f.commands) != 3 || f.commands[0]["seasonNumber"] != float64(1) || f.commands[1]["seasonNumber"] != float64(2) || f.commands[2]["name"] != "EpisodeSearch" {
+			t.Errorf("request for %d episodes: searches = %v", count, f.commands)
+			continue
+		}
+		if got := episodeIDs(f.commands[2]); !slices.Equal(got, want) {
+			t.Fatalf("episode search = %v, want %v", got, want)
+		}
+	}
+}
+
+func episodeIDs(command map[string]any) []int {
+	var ids []int
+	for _, id := range command["episodeIds"].([]any) {
+		ids = append(ids, int(id.(float64)))
+	}
+	return ids
+}
+
+// The middle of an existing Sonarr season can be a complete TMDB season.
+// Preserve earlier monitoring and don't search again for files on disk.
+func TestSubmitSeriesPartialSeasonAlreadyTracked(t *testing.T) {
+	f := newFakeSonarr(t, true, fakeSeason{Number: 1, Episodes: 5, Files: 2, FirstAired: "2020-01-01"})
+	f.episodes[0].Monitored = true
+	req := Request{Seasons: []int{2}, SeasonDetails: []SeasonDetail{{Number: 2, FirstAirDate: "2020-01-08", EpisodeCount: 2}}}
+	f.submitRequest(t, req, map[string]any{"search_on_add": false})
+	if !f.episodes[0].Monitored || len(f.monitorCalls) != 1 || !slices.Equal(f.monitorCalls[0], []int{102, 103}) || len(f.commands) != 0 {
+		t.Fatalf("episodes = %v, monitor calls = %v, searches = %v", f.episodes, f.monitorCalls, f.commands)
+	}
+	f.submitRequest(t, req, nil)
+	if len(f.monitorCalls) != 1 || len(f.commands) != 1 || f.commands[0]["name"] != "EpisodeSearch" || !slices.Equal(episodeIDs(f.commands[0]), []int{103}) {
+		t.Fatalf("monitor calls = %v, searches = %v, want only episode 103 searched", f.monitorCalls, f.commands)
+	}
+}
+
+// Two requested seasons share one Sonarr season. Their overlapping dates
+// must not duplicate an ID or enable the last, undated episode.
+func TestSubmitSeriesOverlappingPartialSeasons(t *testing.T) {
+	f := newFakeSonarr(t, true, fakeSeason{Number: 1, Episodes: 5, FirstAired: "2020-01-01"})
+	f.episodes[4].AirDate = ""
+	req := Request{Seasons: []int{1, 2}, SeasonDetails: []SeasonDetail{
+		{Number: 1, FirstAirDate: "2020-01-01", EpisodeCount: 3},
+		{Number: 2, FirstAirDate: "2020-01-15", EpisodeCount: 2},
+	}}
+	f.submitRequest(t, req, nil)
+	want := []int{101, 102, 103, 104}
+	if f.seasons[0].Monitored || len(f.monitorCalls) != 1 || !slices.Equal(f.monitorCalls[0], want) {
+		t.Fatalf("monitor calls = %v, want only %v", f.monitorCalls, want)
+	}
+	if len(f.commands) != 1 || f.commands[0]["name"] != "EpisodeSearch" || !slices.Equal(episodeIDs(f.commands[0]), want) {
+		t.Fatalf("searches = %v, want one search for %v", f.commands, want)
+	}
+}
+
+func TestCheckSeriesStatusPartialSeason(t *testing.T) {
+	f := newFakeSonarr(t, true, fakeSeason{Number: 1, Monitored: true, Episodes: 5, Files: 2, FirstAired: "2020-01-01"})
+	req := Request{Seasons: []int{2}, SeasonDetails: []SeasonDetail{{Number: 2, FirstAirDate: "2020-01-08", EpisodeCount: 2}}}
+	f.downloadClientConfig = `{"autoRedownloadFailed":false}`
+	f.queue = `[{"episodeId":104,"seasonNumber":1,"status":"failed"},
+		{"episodeId":103,"seasonNumber":1,"status":"downloading","size":100,"sizeleft":30}]`
+	if got := checkRequest(t, f, req); got.Status != StatusDownloading || got.Progress == nil || got.Progress.BytesLeft != 30 {
+		t.Errorf("progress = %+v, want only episode 103", got)
+	}
+	f.queue = `[{"episodeId":104,"seasonNumber":1,"status":"failed"}]`
+	if got := checkRequest(t, f, req); got.Status != StatusQueued {
+		t.Errorf("missing episode 103: got %+v, want queued", got)
+	}
+	f.seasons[0].Files = 3
+	if got := checkRequest(t, f, req); got.Status != StatusCompleted {
+		t.Errorf("episodes 102 and 103 imported: got %+v, want completed", got)
+	}
+	f.queue = `[{"episodeId":103,"seasonNumber":1,"status":"failed"}]`
+	if got := checkRequest(t, f, req); got.Status != StatusFailed {
+		t.Errorf("selected episode failed: got %+v", got)
 	}
 }
 
@@ -753,34 +843,6 @@ func TestSubmitSeriesWaitsForASeriesSonarrIsStillAdding(t *testing.T) {
 	f.submitRequest(t, tmdbSeasonOne, map[string]any{"search_on_add": true})
 	if got := f.seasonMonitored(); !maps.Equal(got, map[int]bool{0: false, 1: true, 2: true, 3: false}) {
 		t.Fatalf("monitored seasons = %v, want 1 and 2", got)
-	}
-}
-
-// A later Sonarr season counts once at least three of the requested
-// episodes fall in it, whatever its size: one stray episode in a season
-// Sonarr has barely listed stays out, and half of a long one comes in.
-func TestSubmitSeriesCountsALaterSeasonFromThreeEpisodes(t *testing.T) {
-	for name, tc := range map[string]struct {
-		seasons []fakeSeason
-		detail  SeasonDetail
-		want    map[int]bool
-	}{
-		"stray premiere of an announced season": {
-			seasons: []fakeSeason{{Number: 1, Episodes: 12, FirstAired: "2024-10-04"}, {Number: 2, Episodes: 1, FirstAired: "2025-07-04"}},
-			detail:  SeasonDetail{Number: 1, FirstAirDate: "2024-10-04", EpisodeCount: 13},
-			want:    map[int]bool{1: true, 2: false},
-		},
-		"twelve of a 25-episode season": {
-			seasons: []fakeSeason{{Number: 1, Episodes: 24, FirstAired: "2023-10-22"}, {Number: 2, Episodes: 25, FirstAired: "2024-04-21"}},
-			detail:  SeasonDetail{Number: 1, FirstAirDate: "2023-10-22", EpisodeCount: 36},
-			want:    map[int]bool{1: true, 2: true},
-		},
-	} {
-		f := newFakeSonarr(t, true, tc.seasons...)
-		f.submitRequest(t, Request{Seasons: []int{1}, SeasonDetails: []SeasonDetail{tc.detail}}, nil)
-		if got := f.seasonMonitored(); !maps.Equal(got, tc.want) {
-			t.Fatalf("%s: monitored seasons = %v, want %v", name, got, tc.want)
-		}
 	}
 }
 
