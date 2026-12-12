@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -28,15 +29,9 @@ const (
 	defaultAddWait = 20 * time.Second
 )
 
-// airDateTolerance lets an episode dated a day before the host's first air
-// date still count: TMDB and Sonarr can date a late-night premiere in
-// different time zones.
-const airDateTolerance = 24 * time.Hour
-
-// ErrStillAdding reports that Sonarr had not finished adding a series within
-// the wait. Fulfill answers it as a temporary failure so the host retries the
-// submission, which then adopts the series.
-var ErrStillAdding = errors.New("sonarr: still adding the series; its seasons are matched on retry")
+// ErrStillAdding means that the series ID or its season list is not
+// ready yet. Retrying the submission adopts the series.
+var ErrStillAdding = errors.New("sonarr: series or episode list unavailable, retry to match its seasons")
 
 // datedSeasons reports whether a season request has a season it can match
 // by air date.
@@ -45,7 +40,7 @@ func datedSeasons(req Request) bool {
 		return false
 	}
 	for _, d := range req.SeasonDetails {
-		if _, ok := firstAired(d); ok {
+		if _, ok := firstAired(d); ok && slices.Contains(req.Seasons, d.Number) {
 			return true
 		}
 	}
@@ -96,25 +91,15 @@ func matchSeasons(episodes []episodeResource, req Request) []int {
 			continue
 		}
 		d := req.SeasonDetails[i]
-		from := first.Add(-airDateTolerance).Format(time.DateOnly)
-		matched := map[int]int{}
-		firstSeason, total := 0, 0
-		for _, e := range aired {
-			if total == d.EpisodeCount {
-				break
-			}
-			if e.AirDate < from {
-				continue
-			}
-			if total == 0 {
-				firstSeason = e.SeasonNumber
-			}
-			matched[e.SeasonNumber]++
-			total++
-		}
-		if total == 0 {
+		start := premiereIndex(aired, first)
+		if start < 0 {
 			out = append(out, number)
 			continue
+		}
+		firstSeason := aired[start].SeasonNumber
+		matched := map[int]int{}
+		for _, e := range aired[start : start+min(d.EpisodeCount, len(aired)-start)] {
+			matched[e.SeasonNumber]++
 		}
 		for season, n := range matched {
 			if season == firstSeason || n >= laterSeasonEpisodes {
@@ -126,18 +111,19 @@ func matchSeasons(episodes []episodeResource, req Request) []int {
 	return slices.Compact(out)
 }
 
-// sonarrSeasons returns the request's seasons in Sonarr's numbering for a
-// series with the given seasons. It reads the episodes only when a season
-// can be matched by air date.
-func (c *SonarrClient) sonarrSeasons(ctx context.Context, client *httpclient.Client, seriesID int, seasons []seasonResource, req Request) ([]int, error) {
-	if !datedSeasons(req) {
-		return req.Seasons, nil
+// Prefer an exact date. A time zone can move the premiere by one day,
+// but the previous day's finale must not start a new season request.
+func premiereIndex(aired []episodeResource, first time.Time) int {
+	for _, offset := range []int{0, 1, -1} {
+		date := first.AddDate(0, 0, offset).Format(time.DateOnly)
+		i, found := slices.BinarySearchFunc(aired, date, func(e episodeResource, date string) int {
+			return cmp.Compare(e.AirDate, date)
+		})
+		if found && (offset >= 0 || aired[i].EpisodeNumber == 1) {
+			return i
+		}
 	}
-	episodes, err := regularEpisodes(ctx, client, seriesID, seasons)
-	if err != nil {
-		return nil, err
-	}
-	return matchSeasons(episodes, req), nil
+	return -1
 }
 
 // seasonEpisodes reads one season's episodes. Reads go one season at a time:
@@ -182,10 +168,10 @@ func (c *SonarrClient) waitUntilAdded(ctx context.Context, client *httpclient.Cl
 	poll := cmp.Or(c.addPoll, defaultAddPoll)
 	for {
 		series, err := c.seriesByID(waitCtx, client, seriesID)
-		if err == nil && series.AddOptions == nil {
+		if err == nil && series.ID == seriesID && series.AddOptions == nil {
 			return series.Seasons, nil
 		}
-		if err != nil && waitCtx.Err() == nil {
+		if err != nil && waitCtx.Err() == nil && !temporarySonarrError(err) {
 			return nil, err
 		}
 		select {
@@ -197,4 +183,14 @@ func (c *SonarrClient) waitUntilAdded(ctx context.Context, client *httpclient.Cl
 		case <-time.After(poll):
 		}
 	}
+}
+
+// Retrying a read is safe even if Sonarr received the first one.
+func temporarySonarrError(err error) bool {
+	var status *httpclient.StatusError
+	if errors.As(err, &status) {
+		return status.StatusCode == http.StatusRequestTimeout || status.StatusCode == http.StatusTooManyRequests || status.StatusCode >= 500
+	}
+	var transport *url.Error
+	return errors.As(err, &transport)
 }

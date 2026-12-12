@@ -30,6 +30,7 @@ type fakeSeason struct {
 type fakeEpisode struct {
 	ID        int
 	Season    int
+	Number    int
 	Monitored bool
 	AirDate   string
 }
@@ -54,6 +55,7 @@ type fakeSonarr struct {
 	// add handling of a new series end. Until then episode reads answer
 	// empty.
 	refreshPolls int
+	addWait      time.Duration
 
 	posted       map[string]any
 	configReads  int
@@ -85,7 +87,7 @@ func (f *fakeSonarr) resetEpisodes() {
 		first, _ := time.Parse(time.DateOnly, s.FirstAired)
 		for n := range s.Episodes {
 			id++
-			e := fakeEpisode{ID: id, Season: s.Number, Monitored: s.Monitored}
+			e := fakeEpisode{ID: id, Season: s.Number, Number: n + 1, Monitored: s.Monitored}
 			if s.FirstAired != "" {
 				e.AirDate = first.AddDate(0, 0, 7*n).Format(time.DateOnly)
 			}
@@ -214,7 +216,7 @@ func (f *fakeSonarr) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, e := range f.episodes {
 			if season == strconv.Itoa(e.Season) {
-				episode := map[string]any{"id": e.ID, "seasonNumber": e.Season, "monitored": e.Monitored}
+				episode := map[string]any{"id": e.ID, "seasonNumber": e.Season, "episodeNumber": e.Number, "monitored": e.Monitored}
 				if e.AirDate != "" {
 					episode["airDate"] = e.AirDate
 				}
@@ -291,13 +293,14 @@ func (f *fakeSonarr) submitRequest(t *testing.T, req Request, options map[string
 }
 
 // submitWith submits req to the fake behind server, polling for Sonarr to
-// finish adding a new series every millisecond for up to 50ms.
+// finish adding a new series every millisecond.
 func (f *fakeSonarr) submitWith(server *httptest.Server, req Request, options map[string]any) (FulfillmentResult, error) {
 	qualityProfileID := 3
 	tvdbID := f.tvdbID
 	req.MediaType, req.TVDBID, req.Title = MediaTypeSeries, &tvdbID, "Game of Thrones"
 	client := NewSonarrClient(server.Client())
-	client.addPoll, client.addWait = time.Millisecond, 50*time.Millisecond
+	client.addPoll = time.Millisecond
+	client.addWait = f.addWait
 	return client.SubmitSeries(context.Background(), req, Instance{
 		Kind:             "sonarr",
 		BaseURL:          server.URL,
@@ -725,15 +728,17 @@ func TestSubmitSeriesKeepsSmallMismatchesInsideTheSeason(t *testing.T) {
 func TestSubmitSeriesRetriesWhenSonarrIsStillAddingTheSeries(t *testing.T) {
 	f := splitCour(t, false)
 	f.refreshPolls = 1 << 20
+	f.addWait = 50 * time.Millisecond
 	server := httptest.NewServer(sonarrV4(f.ServeHTTP))
-	defer server.Close()
-	if _, err := f.submitWith(server, tmdbSeasonOne, map[string]any{"search_on_add": true}); !errors.Is(err, ErrStillAdding) {
+	_, err := f.submitWith(server, tmdbSeasonOne, map[string]any{"search_on_add": true})
+	server.Close() // Wait for the last canceled poll before changing refreshPolls.
+	if !errors.Is(err, ErrStillAdding) {
 		t.Fatalf("SubmitSeries error = %v, want ErrStillAdding", err)
 	}
 	if got := f.seasonMonitored(); !maps.Equal(got, map[int]bool{0: false, 1: false, 2: false, 3: false}) {
 		t.Fatalf("monitored seasons = %v after the failed wait, want none", got)
 	}
-	f.refreshPolls = 0
+	f.refreshPolls, f.addWait = 0, 0
 	f.submitRequest(t, tmdbSeasonOne, map[string]any{"search_on_add": true})
 	if got := f.seasonMonitored(); !maps.Equal(got, map[int]bool{0: false, 1: true, 2: true, 3: false}) {
 		t.Fatalf("monitored seasons = %v after the retry, want 1 and 2", got)
@@ -776,5 +781,76 @@ func TestSubmitSeriesCountsALaterSeasonFromThreeEpisodes(t *testing.T) {
 		if got := f.seasonMonitored(); !maps.Equal(got, tc.want) {
 			t.Fatalf("%s: monitored seasons = %v, want %v", name, got, tc.want)
 		}
+	}
+}
+
+func TestSubmitSeriesMatchesPremiere(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		want    int
+		seasons []fakeSeason
+	}{
+		{"previous finale yesterday", 2, []fakeSeason{
+			{Number: 1, Episodes: 2, FirstAired: "2024-01-02"},
+			{Number: 2, Episodes: 2, FirstAired: "2024-01-10"},
+		}},
+		{"premiere a day early", 3, []fakeSeason{
+			{Number: 2, Episodes: 2, FirstAired: "2023-01-01"},
+			{Number: 3, Episodes: 2, FirstAired: "2024-01-09"},
+		}},
+		{"undated season before another premiere", 2, []fakeSeason{
+			{Number: 2, Episodes: 2},
+			{Number: 3, Episodes: 2, FirstAired: "2025-01-10"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeSonarr(t, true, tc.seasons...)
+			f.submitRequest(t, Request{Seasons: []int{2}, SeasonDetails: []SeasonDetail{
+				{Number: 2, FirstAirDate: "2024-01-10", EpisodeCount: 2},
+			}}, nil)
+			if got := f.searchedSeasons(); !slices.Equal(got, []int{tc.want}) {
+				t.Fatalf("searched seasons = %v, want [%d]", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSubmitSeriesRecoversDatedAdd(t *testing.T) {
+	for _, failure := range []string{"missing ID", "temporary refresh error", "temporary episode error"} {
+		t.Run(failure, func(t *testing.T) {
+			f := splitCour(t, false)
+			failed := false
+			server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+				if failure == "missing ID" && r.Method == http.MethodPost && r.URL.Path == "/api/v3/series" {
+					f.ServeHTTP(httptest.NewRecorder(), r)
+					w.WriteHeader(http.StatusCreated)
+					return
+				}
+				if !failed && f.seriesID != 0 && r.Method == http.MethodGet && (failure != "temporary episode error" || r.URL.Path == "/api/v3/episode") {
+					failed = true
+					http.Error(w, "refreshing", http.StatusServiceUnavailable)
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			result, err := f.submitWith(server, tmdbSeasonOne, nil)
+			if errors.Is(err, ErrStillAdding) {
+				result, err = f.submitWith(server, tmdbSeasonOne, nil)
+			}
+			if err != nil || result.ExternalID != "24" || !slices.Equal(f.searchedSeasons(), []int{1, 2}) {
+				t.Fatalf("result = %+v, err = %v, searched = %v", result, err, f.commands)
+			}
+		})
+	}
+}
+
+func TestCheckSeriesStatusDetectsUnmonitoredSplit(t *testing.T) {
+	f := splitCour(t, true)
+	f.seasons[1].Monitored, f.seasons[1].Files = true, 12
+	// Sonarr listed the second half only after submission, leaving it unmonitored.
+	f.resetEpisodes()
+	if got := checkRequest(t, f, tmdbSeasonOne); got.Status != StatusFailed {
+		t.Fatalf("status = %+v, want a failed target an admin can retry", got)
 	}
 }

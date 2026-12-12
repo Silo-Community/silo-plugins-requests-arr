@@ -99,13 +99,13 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 	}
 
 	var targets []*pluginv1.FulfillmentTarget
+	var pending error
+	var queued bool
 	for _, pt := range planned {
 		resolved := arr.ResolveInstance(pt)
 		result, err := submit(ctx, r, resolved)
 		if errors.Is(err, arr.ErrStillAdding) {
-			// A failed target is final; a failed call is retried, and the
-			// retry adopts the series once Sonarr has finished adding it.
-			return nil, status.Error(codes.Unavailable, err.Error())
+			pending = err
 		}
 		t := &pluginv1.FulfillmentTarget{
 			Quality:      pt.Quality,
@@ -115,11 +115,17 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 			t.Status = string(arr.StatusFailed)
 			t.Message = err.Error()
 		} else {
+			queued = true
 			t.Status = string(arr.StatusQueued)
 			t.ExternalId = result.ExternalID
 			t.ExternalStatus = result.ExternalStatus
 		}
 		targets = append(targets, t)
+	}
+	// Silo retries a failed call as a unit. Once any target succeeded,
+	// keep its ID and report the other tier separately, as routed calls do.
+	if pending != nil && !queued {
+		return nil, status.Error(codes.Unavailable, pending.Error())
 	}
 	return &pluginv1.FulfillResponse{Targets: targets}, nil
 }

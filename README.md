@@ -16,29 +16,30 @@ The plugin declares `supports_seasons`, so Silo can send it a series request
 that names seasons, including a request for the seasons a series in the
 library is missing.
 
-- A new series is added with only the requested seasons monitored, and the
-  add-time search covers only them. Seasons Sonarr learns of later stay
-  unmonitored.
-- A series Sonarr already has keeps its other seasons as they are. The
-  requested seasons, and every episode in them, are monitored and searched.
-- A repeated request changes nothing more, and does not search a season whose
-  aired episodes are all on disk.
-- A request counts as complete when the aired, monitored episodes of its
-  seasons are on disk; downloads for other seasons do not affect it.
+Silo uses TMDB season numbers. Sonarr sometimes splits one TMDB season
+across several seasons or groups several into one.
 
-Silo numbers seasons as TMDB does, and Sonarr numbers some series
-differently: TMDB's one 24-episode season of DAN DA DAN is Sonarr's seasons 1
-and 2. When Silo sends a requested season's first air date and episode count,
-the plugin takes the first that many regular episodes Sonarr lists as airing
-from that date (a day earlier counts too, for time zones) and works on the
-Sonarr seasons that hold them: the season holding the first of those
-episodes, and any later one holding at least three of them, so an episode or
-two of disagreement does not add a whole season. A new series is then added
-with nothing monitored; once Sonarr has finished adding it (the plugin waits
-up to 20 seconds), the matched seasons are monitored and searched. If Sonarr
-takes longer, the plugin reports a temporary failure, and Silo retries the
-submission a few minutes later and matches the series then. A season without a date or count, or whose
-episodes Sonarr does not list, is matched by number.
+When Silo supplies a first air date and episode count, the plugin looks for
+the premiere on that date, then the following day, then the previous day
+if that episode starts a Sonarr season. Without a match or both pieces of
+information, it uses the season number. Specials always use season 0.
+
+Starting at the premiere, the plugin counts the requested number of
+regular episodes in air date order. It monitors the entire Sonarr season
+that holds the premiere and any other season with at least three matching
+episodes. This can include extra episodes or leave out a split of one or two.
+
+- For a new series, the plugin leaves future seasons unmonitored. When
+  matching by date, it waits up to 20 seconds for Sonarr to finish adding
+  the series before it sets monitoring and runs any searches.
+- If Sonarr is still adding the series and no target succeeded, Silo can
+  retry the submission. When another quality already succeeded, an admin
+  may need to retry the failed quality.
+- Existing series keep their other seasons unchanged. The plugin monitors
+  all episodes in the selected seasons and skips searches for complete seasons.
+- Only the selected seasons count toward download progress and completion.
+  If Sonarr later lists a missing, aired episode that it isn't monitoring,
+  the plugin flags the target for an admin to retry.
 
 The connection's Monitor policy applies only to whole-series requests. Radarr
 ignores seasons.

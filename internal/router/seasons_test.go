@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -90,5 +92,70 @@ func TestDescriptorSeasonsOnlyApplyToSeries(t *testing.T) {
 	specials := descriptorToRequest(&pluginv1.RequestDescriptor{MediaType: "series", Seasons: []int32{2, 0, 2}})
 	if !slices.Equal(specials.Seasons, []int{0, 2}) {
 		t.Fatalf("seasons = %v, want [0 2]", specials.Seasons)
+	}
+}
+
+// A slow second connection must not discard the first target or cause Silo
+// to submit its searches again. With no successful target Silo can retry.
+func TestFulfillDatedSeasonsPreservesSuccessfulTier(t *testing.T) {
+	const series = `{"id":24,"tvdbId":42,"monitored":true,"seasons":[{"seasonNumber":1,"monitored":true},{"seasonNumber":2,"monitored":true}]}`
+	var searches []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/hd/api/v3/series":
+			_, _ = w.Write([]byte("[" + series + "]"))
+		case "/hd/api/v3/series/24":
+			_, _ = w.Write([]byte(series))
+		case "/hd/api/v3/episode":
+			if r.URL.Query().Get("seasonNumber") == "1" {
+				_, _ = w.Write([]byte(`[{"id":1,"seasonNumber":1,"monitored":true,"airDate":"2024-01-01"}]`))
+			} else {
+				_, _ = w.Write([]byte(`[
+					{"id":2,"seasonNumber":2,"monitored":true,"airDate":"2024-02-01"},
+					{"id":3,"seasonNumber":2,"monitored":true,"airDate":"2024-02-02"},
+					{"id":4,"seasonNumber":2,"monitored":true,"airDate":"2024-02-03"}
+				]`))
+			}
+		case "/hd/api/v3/command":
+			var command struct{ SeasonNumber int }
+			if err := json.NewDecoder(r.Body).Decode(&command); err != nil {
+				t.Error(err)
+			}
+			searches = append(searches, command.SeasonNumber)
+		case "/uhd/api/v3/series":
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusCreated) // ID not visible yet.
+			} else {
+				_, _ = w.Write([]byte("[]"))
+			}
+		case "/uhd/api/v3/series/lookup":
+			_, _ = w.Write([]byte("[" + series + "]"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	hd := sibConn("hd", map[string]any{"service_kind": "sonarr", "is_default": true, "quality_profile_id": 1})
+	uhd := sibConn("uhd", map[string]any{"service_kind": "sonarr", "is_default_4k": true, "quality_profile_id": 1, "metadata_language": 1})
+	hd.BaseUrl, uhd.BaseUrl = server.URL+"/hd", server.URL+"/uhd"
+	hd.ApiKey, uhd.ApiKey = "k", "k"
+	req := &pluginv1.FulfillRequest{
+		Request: &pluginv1.RequestDescriptor{
+			MediaType: "series", ExternalIds: map[string]string{"tvdb": "42"}, Seasons: []int32{1},
+			SeasonDetails: []*pluginv1.RequestedSeason{{Number: 1, FirstAirDate: "2024-01-01", EpisodeCount: 4}},
+		},
+		Connections: []*pluginv1.RouterConnection{hd, uhd},
+		Qualities:   []*pluginv1.RequestedQuality{{Id: "1080p"}, {Id: "2160p", Is4K: true}},
+	}
+	resp, err := New().Fulfill(t.Context(), req)
+	if err != nil || len(resp.GetTargets()) != 2 || resp.Targets[0].ExternalId != "24" || resp.Targets[1].Status != "failed" {
+		t.Errorf("mixed result = %v, %v", resp, err)
+	}
+	if !slices.Equal(searches, []int{1, 2}) {
+		t.Errorf("searched seasons = %v, want [1 2]", searches)
+	}
+	req.Qualities = req.Qualities[1:]
+	if _, err := New().Fulfill(t.Context(), req); status.Code(err) != codes.Unavailable {
+		t.Fatalf("single pending tier = %v, want Unavailable", err)
 	}
 }

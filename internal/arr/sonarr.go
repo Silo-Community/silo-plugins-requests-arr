@@ -243,6 +243,10 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 			}
 			return resultFromSeries(existing), nil
 		}
+		if byAirDate {
+			// There is no add-time search to make progress without the ID.
+			return FulfillmentResult{}, ErrStillAdding
+		}
 		return AcceptedWithoutResponse("sonarr"), nil
 	}
 	if byAirDate {
@@ -290,18 +294,23 @@ func (c *SonarrClient) adoptSeries(ctx context.Context, client *httpclient.Clien
 	if len(req.Seasons) == 0 {
 		return resultFromSeries(existing), nil
 	}
+	seasons := req.Seasons
+	var episodes []episodeResource
 	if datedSeasons(req) {
 		added, err := c.waitUntilAdded(ctx, client, existing.ID)
 		if err != nil {
 			return FulfillmentResult{}, err
 		}
-		existing.Seasons = added
+		episodes, err = regularEpisodes(ctx, client, existing.ID, added)
+		if temporarySonarrError(err) && ctx.Err() == nil {
+			return FulfillmentResult{}, ErrStillAdding
+		}
+		if err != nil {
+			return FulfillmentResult{}, err
+		}
+		seasons = matchSeasons(episodes, req)
 	}
-	seasons, err := c.sonarrSeasons(ctx, client, existing.ID, existing.Seasons, req)
-	if err != nil {
-		return FulfillmentResult{}, err
-	}
-	if err := c.addSeasons(ctx, client, existing.ID, seasons, searchOnAdd(integration)); err != nil {
+	if err := c.addSeasons(ctx, client, existing.ID, seasons, episodes, searchOnAdd(integration)); err != nil {
 		return FulfillmentResult{}, err
 	}
 	return resultFromSeries(existing), nil
@@ -311,7 +320,7 @@ func (c *SonarrClient) adoptSeries(ctx context.Context, client *httpclient.Clien
 // episode in them included, and searches those seasons when search is set. It
 // never unmonitors anything. The series is read and written back whole, so
 // fields this client does not model survive the update.
-func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client, seriesID int, requested []int, search bool) error {
+func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client, seriesID int, requested []int, episodes []episodeResource, search bool) error {
 	path := "/api/v3/series/" + strconv.Itoa(seriesID)
 	var raw map[string]any
 	if err := client.GetJSON(ctx, path, &raw); err != nil {
@@ -362,12 +371,13 @@ func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client
 		if err := client.DoJSON(ctx, http.MethodPut, path, raw, nil); err != nil {
 			return err
 		}
+		episodes = nil // The series PUT changed episode flags.
 	}
 
 	// A season already monitored can still hold unmonitored episodes (a
 	// "future" or "recent" policy leaves the aired ones off), which Sonarr
 	// would neither search nor count. Monitor them too.
-	if err := c.monitorSeasonEpisodes(ctx, client, seriesID, requested); err != nil {
+	if err := c.monitorSeasonEpisodes(ctx, client, seriesID, requested, episodes); err != nil {
 		return err
 	}
 
@@ -384,19 +394,36 @@ func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client
 }
 
 type episodeResource struct {
-	ID            int    `json:"id"`
-	SeasonNumber  int    `json:"seasonNumber"`
-	EpisodeNumber int    `json:"episodeNumber"`
-	Monitored     bool   `json:"monitored"`
-	AirDate       string `json:"airDate"`
+	ID            int       `json:"id"`
+	SeasonNumber  int       `json:"seasonNumber"`
+	EpisodeNumber int       `json:"episodeNumber"`
+	Monitored     bool      `json:"monitored"`
+	AirDate       string    `json:"airDate"`
+	HasFile       bool      `json:"hasFile"`
+	AirDateUTC    time.Time `json:"airDateUtc"`
+}
+
+func (e episodeResource) aired(now time.Time) bool {
+	if !e.AirDateUTC.IsZero() {
+		return !e.AirDateUTC.After(now)
+	}
+	return e.AirDate != "" && e.AirDate < now.Format(time.DateOnly)
 }
 
 // monitorSeasonEpisodes monitors the unmonitored episodes of the requested
 // seasons. It reads one season at a time: the whole episode list of a series
 // with 1,000+ episodes is too large to read in one response.
-func (c *SonarrClient) monitorSeasonEpisodes(ctx context.Context, client *httpclient.Client, seriesID int, requested []int) error {
+func (c *SonarrClient) monitorSeasonEpisodes(ctx context.Context, client *httpclient.Client, seriesID int, requested []int, snapshot []episodeResource) error {
 	var ids []int
+	for _, episode := range snapshot {
+		if !episode.Monitored && slices.Contains(requested, episode.SeasonNumber) {
+			ids = append(ids, episode.ID)
+		}
+	}
 	for _, seasonNumber := range requested {
+		if snapshot != nil && seasonNumber > 0 {
+			continue // The matching pass already read every regular season.
+		}
 		episodes, err := seasonEpisodes(ctx, client, seriesID, seasonNumber)
 		if err != nil {
 			return err
@@ -476,6 +503,7 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 	}
 
 	var series *seriesStatusResource
+	var episodes []episodeResource
 	if datedSeasons(req) {
 		// Count the Sonarr seasons that hold the requested episodes.
 		read, err := c.seriesByID(ctx, client, seriesID)
@@ -486,9 +514,11 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 			return FulfillmentStatus{}, err
 		}
 		series = &read
-		if req.Seasons, err = c.sonarrSeasons(ctx, client, seriesID, series.Seasons, req); err != nil {
+		episodes, err = regularEpisodes(ctx, client, seriesID, series.Seasons)
+		if err != nil {
 			return FulfillmentStatus{}, err
 		}
+		req.Seasons = matchSeasons(episodes, req)
 	}
 	queues, err := c.queueDetails(ctx, client, seriesID)
 	if err != nil {
@@ -534,6 +564,21 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 					stats.EpisodeCount += season.Statistics.EpisodeCount
 					stats.EpisodeFileCount += season.Statistics.EpisodeFileCount
 				}
+			}
+		}
+		// A split can appear after submission. Sonarr excludes missing,
+		// unmonitored episodes from its totals, so the first half alone
+		// could otherwise look complete. Let an admin retry the request.
+		now := time.Now().UTC()
+		for _, e := range episodes {
+			if !e.Monitored && !e.HasFile && e.aired(now) && slices.Contains(req.Seasons, e.SeasonNumber) {
+				return FulfillmentStatus{
+					Status:          StatusFailed,
+					IntegrationKind: "sonarr",
+					ExternalID:      req.ExternalID,
+					ExternalStatus:  "unmonitored",
+					Message:         fmt.Sprintf("Sonarr has unmonitored missing episodes in season %d. Retry the request to monitor them.", e.SeasonNumber),
+				}, nil
 			}
 		}
 		if stats.complete() {
