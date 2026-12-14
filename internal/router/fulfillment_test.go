@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -121,5 +122,76 @@ func TestDescribeNewSonarr(t *testing.T) {
 	d, err := New().DescribeConnection(t.Context(), &pb.DescribeConnectionRequest{Connection: c, Probe: true})
 	if err != nil || d.GetSuggestedConfig().AsMap()["service_kind"] != "sonarr" || !d.GetSupportsSeasons() || c.Config.AsMap()["service_kind"] != "" {
 		t.Fatalf("bad suggestion %v %v", d, err)
+	}
+}
+
+func TestReuseMovieWithUnconfirmedSearch(t *testing.T) {
+	var searches atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v3/movie":
+			_, _ = fmt.Fprint(w, `[{"id":91,"tmdbId":42,"qualityProfileId":1,"monitored":true,"hasFile":false}]`)
+		case "GET /api/v3/movie/91":
+			_, _ = fmt.Fprint(w, `{"id":91,"hasFile":false}`)
+		case "GET /api/v3/queue/details", "GET /api/v3/command":
+			_, _ = fmt.Fprint(w, "[]")
+		case "POST /api/v3/command":
+			searches.Add(1)
+			w.WriteHeader(502)
+		default:
+			t.Errorf("unexpected operation %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := sibConn("films", map[string]any{"service_kind": "radarr", "root_folder": "/movies", "quality_profile_id": 1, "is_default": true})
+	c.BaseUrl, c.ApiKey = srv.URL, "key"
+	d := &pb.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}}
+	cs := []*pb.RouterConnection{c}
+	s := New()
+	op := &pb.FulfillmentOperation{TargetId: "t1", OperationKey: "k1", Job: &pb.FulfillmentJob{ConnectionId: c.Id, VariantId: "standard", Settings: c.Config}}
+	ops := []*pb.FulfillmentOperation{op}
+	res, err := s.Submit(t.Context(), &pb.SubmitRequest{Request: d, Connections: cs, Operations: ops})
+	if err != nil || len(res.GetResults()) != 1 || res.Results[0].Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ALREADY_PRESENT || res.Results[0].GetDiagnostic().GetCode() != "search_unconfirmed" || res.Results[0].ExternalId != "91" || searches.Load() != 1 {
+		t.Fatalf("submit: %v, %v; searches %d", res, err, searches.Load())
+	}
+	recovered, err := s.GetStatus(t.Context(), &pb.GetStatusRequest{Request: d, Connections: cs, Operations: ops})
+	if err != nil || len(recovered.GetResults()) != 1 || recovered.Results[0].ExternalId != "91" || searches.Load() != 1 {
+		t.Fatalf("recovery: %v, %v; searches %d", recovered, err, searches.Load())
+	}
+	legacy, err := s.Fulfill(t.Context(), &pb.FulfillRequest{Request: d, Connections: cs, Qualities: []*pb.RequestedQuality{{Id: "1080p"}}})
+	if err != nil || len(legacy.GetTargets()) != 1 || legacy.Targets[0].ExternalStatus != "existing_search_unconfirmed" || searches.Load() != 2 {
+		t.Fatalf("legacy: %v, %v; searches %d", legacy, err, searches.Load())
+	}
+}
+
+func TestReuseUnmonitoredMovieKeepsConnectionPolicy(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/api/v3/movie" {
+			t.Errorf("unexpected operation %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = fmt.Fprint(w, `[{"id":91,"tmdbId":42,"qualityProfileId":1,"monitored":false,"hasFile":false}]`)
+	}))
+	defer srv.Close()
+	c := sibConn("films", map[string]any{"service_kind": "radarr", "root_folder": "/movies", "quality_profile_id": 1, "is_default": true, "monitored": false, "search_on_add": false})
+	c.BaseUrl, c.ApiKey = srv.URL, "key"
+	d := &pb.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}}
+	cs := []*pb.RouterConnection{c}
+	s := New()
+	legacy, err := s.Fulfill(t.Context(), &pb.FulfillRequest{Request: d, Connections: cs, Qualities: []*pb.RequestedQuality{{Id: "1080p"}}})
+	if err != nil || len(legacy.GetTargets()) != 1 || legacy.Targets[0].ExternalStatus != "existing" {
+		t.Errorf("legacy: %v, %v", legacy, err)
+	}
+	plan, err := s.Plan(t.Context(), &pb.PlanRequest{Request: d, Connections: cs, Actions: []*pb.FulfillmentAction{{Id: "movie", ConnectionId: c.Id, VariantId: "standard"}}})
+	if err != nil || len(plan.GetJobs()) != 1 {
+		t.Fatalf("plan: %v,%v", plan, err)
+	}
+	c.Config.Fields["monitored"] = structpb.NewBoolValue(true)
+	c.Config.Fields["search_on_add"] = structpb.NewBoolValue(true)
+	res, err := s.Submit(t.Context(), &pb.SubmitRequest{Request: d, Connections: cs, Operations: []*pb.FulfillmentOperation{{TargetId: "t1", OperationKey: "k1", Job: plan.Jobs[0]}}})
+	if err != nil || len(res.GetResults()) != 1 || res.Results[0].Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ALREADY_PRESENT || res.Results[0].ExternalId != "91" {
+		t.Fatalf("submit: %v, %v", res, err)
 	}
 }

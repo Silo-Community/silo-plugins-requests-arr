@@ -132,6 +132,11 @@ func (*Server) ValidateDestination(ctx context.Context, req *pb.ValidateDestinat
 	cfg := req.GetConnection().GetConfig().AsMap()
 	overrides := a.GetOverrides().AsMap()
 	settings := map[string]any{}
+	// Monitoring belongs to the connection; actions cannot override it.
+	if monitored, ok := in.Options["monitored"]; ok {
+		settings["monitored"] = monitored
+	}
+
 	for _, f := range routeFields(in.Kind) {
 		if value, ok := overrides[f.Key]; ok {
 			if !validOption(f, value) {
@@ -322,6 +327,12 @@ func (*Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitRes
 			}
 		default:
 			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ACCEPTED
+			if response.ExternalStatus == arr.MovieSearchUnconfirmed {
+				result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "search_unconfirmed", Message: "The movie is in Radarr, but the search could not be confirmed."}
+			}
+			if response.ExternalStatus == arr.MovieReused || response.ExternalStatus == arr.MovieSearchUnconfirmed {
+				result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ALREADY_PRESENT
+			}
 			result.ExternalId = response.ExternalID
 			result.Status = "queued"
 		}

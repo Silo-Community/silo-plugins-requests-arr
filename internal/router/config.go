@@ -42,6 +42,9 @@ func instanceFromConnection(c *pluginv1.RouterConnection) arr.Instance {
 			in.Options[k] = v
 		}
 	}
+	if monitored, ok := cfg["monitored"].(bool); ok && in.Kind != "sonarr" {
+		in.Options["monitored"] = monitored
+	}
 	return in
 }
 

@@ -220,7 +220,7 @@ func TestExistingTitleHonorsChosenSettings(t *testing.T) {
 			}
 			var adds, edits atomic.Int32
 			path := "/api/v3/" + tc.media
-			existing := fmt.Sprintf(`{"id":91,"%sId":123,"qualityProfileId":2,"rootFolderPath":"/films","monitored":true,"seasons":[{"seasonNumber":1,"monitored":false}]}`, id)
+			existing := fmt.Sprintf(`{"id":91,"%sId":123,"qualityProfileId":2,"rootFolderPath":"/films","monitored":true,"hasFile":true,"seasons":[{"seasonNumber":1,"monitored":false}]}`, id)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet {
 					if tc.conflict && r.URL.Path == path && r.Method == http.MethodPost {
@@ -298,7 +298,7 @@ func TestExistingTitleHonorsChosenSettings(t *testing.T) {
 				if got.Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED || got.GetDiagnostic().GetCode() != "choices" || got.ExternalId != "" {
 					t.Fatalf("adopted mismatched title %v", got)
 				}
-			} else if got.ExternalId != "91" {
+			} else if got.ExternalId != "91" || got.Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ALREADY_PRESENT || got.Status != "queued" {
 				t.Fatalf("expected adoption %v", got)
 			}
 		})

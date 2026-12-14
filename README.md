@@ -10,6 +10,19 @@ The plugin is stateless: it stores nothing. All credentials and per-connection
 configuration (service endpoint, API key, root folder, quality profile, tags,
 default/4K/anime flags, etc.) are supplied by the Silo host on every call.
 
+## Existing Radarr movies
+
+For an approved movie request, the plugin first looks up the TMDB ID in the
+selected Radarr instance. If the movie already exists, the plugin reuses its
+Radarr ID. It keeps the existing profile, folder and tags. A conflict with
+an explicitly chosen profile or folder stops the request before any edit.
+
+The plugin enables monitoring when required. With Search on add enabled,
+it asks Radarr to search if the movie has no file, no queue entry and no
+active movie search. If the plugin cannot check or confirm a search, it
+still returns the existing movie ID with a warning. Checking status or
+recovering a lost add response never changes monitoring or starts a search.
+
 ## Season requests
 
 The plugin declares `supports_seasons`, so Silo can send it a series request
