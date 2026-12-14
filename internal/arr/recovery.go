@@ -1,0 +1,56 @@
+package arr
+
+import (
+	"context"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
+	"slices"
+	"strconv"
+)
+
+// RecoverOrder looks up a lost submission without updating monitoring or
+// reissuing a search. A matching title alone cannot confirm a season order.
+func RecoverOrder(ctx context.Context, r Request, in Instance) (string, error) {
+	client := httpclient.New(in.BaseURL, in.APIKeyRef, nil)
+	if in.QualityProfileID == nil {
+		return "", nil
+	}
+	switch r.MediaType {
+	case MediaTypeMovie:
+		m, found, err := NewRadarrClient(nil).findMovieByTMDBID(ctx, client, r.TMDBID)
+		if err != nil || !found || m.QualityProfileID != *in.QualityProfileID || !m.Monitored {
+			return "", err
+		}
+		return strconv.Itoa(m.ID), nil
+	case MediaTypeSeries:
+		if r.TVDBID == nil {
+			return "", nil
+		}
+		s, found, err := NewSonarrClient(nil).findSeriesByTVDBID(ctx, client, *r.TVDBID)
+		if err != nil || !found || s.QualityProfileID != *in.QualityProfileID || !s.Monitored {
+			return "", err
+		}
+		selection := seasonSelection{whole: r.Seasons}
+		if datedSeasons(r) {
+			episodes, err := regularEpisodes(ctx, client, s.ID, s.Seasons)
+			if err != nil {
+				return "", err
+			}
+			selection = matchSeasons(episodes, r)
+			if len(selection.whole) == 0 && len(selection.partial) == 0 {
+				return "", nil
+			}
+			for id := range selection.partial {
+				if !slices.ContainsFunc(episodes, func(e episodeResource) bool { return e.ID == id && (e.Monitored || e.HasFile) }) {
+					return "", nil
+				}
+			}
+		}
+		for _, n := range selection.whole {
+			if !slices.ContainsFunc(s.Seasons, func(v seasonResource) bool { return v.SeasonNumber == n && (v.Monitored || v.Statistics.complete()) }) {
+				return "", nil
+			}
+		}
+		return strconv.Itoa(s.ID), nil
+	}
+	return "", nil
+}

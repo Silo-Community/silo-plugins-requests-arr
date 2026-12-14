@@ -16,7 +16,8 @@ var version string
 var manifestJSON []byte
 
 func main() {
-	runtime.ServeManifest(manifestJSON, version, runtime.CapabilityServers{
-		RequestRouter: router.New(),
-	})
+	server := router.New()
+	runtime.ServeManifestWithOptions(manifestJSON, version, runtime.CapabilityServers{
+		RequestRouter: server,
+	}, runtime.WithRequestFulfillment(server))
 }
