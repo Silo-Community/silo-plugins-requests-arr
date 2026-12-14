@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -173,10 +174,11 @@ func TestRequestProfilesRespectAllowedQualities(t *testing.T) {
 	defer srv.Close()
 	s := New()
 	for _, tc := range []struct {
-		kind, media, version, want string
+		kind, media, version string
+		want                 []string
 	}{
-		{"sonarr", "series", "standard", "13456"},
-		{"radarr", "movie", "uhd", "2346"},
+		{"sonarr", "series", "standard", []string{"1", "3", "4", "5", "6"}},
+		{"radarr", "movie", "uhd", []string{"2", "3", "4", "6"}},
 	} {
 		c := sibConn("arr", map[string]any{"service_kind": tc.kind, "is_4k": tc.version == "uhd", "quality_profile_id": 1, "root_folder": "/library"})
 		c.BaseUrl, c.ApiKey = srv.URL, "key"
@@ -186,12 +188,12 @@ func TestRequestProfilesRespectAllowedQualities(t *testing.T) {
 			t.Fatalf("description %v: %v", d, err)
 		}
 		for _, fields := range [][]*pb.AdminFormField{d.RequesterFields, d.ApproverFields} {
-			var got string
+			var got []string
 			for _, o := range fields[0].Options {
-				got += o.Value
+				got = append(got, o.Value)
 			}
-			if got != tc.want {
-				t.Errorf("%s selectable profiles %s, want %s", tc.kind, got, tc.want)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("%s selectable profiles %q, want %q", tc.kind, got, tc.want)
 			}
 		}
 	}
