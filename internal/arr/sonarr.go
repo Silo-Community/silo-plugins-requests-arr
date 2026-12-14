@@ -25,6 +25,10 @@ var SeriesMonitorPolicies = []string{"all", "future", "recent", "lastSeason", "f
 // policy that is actually sent.
 const DefaultSeriesMonitorPolicy = "all"
 
+func monitorsNewSeasons(policy string) bool {
+	return policy == "all" || policy == "recent" || policy == "future"
+}
+
 // IsSeriesMonitorPolicy reports whether policy is one of SeriesMonitorPolicies.
 func IsSeriesMonitorPolicy(policy string) bool {
 	return slices.Contains(SeriesMonitorPolicies, policy)
@@ -54,8 +58,8 @@ type seriesResource struct {
 	MonitorNewItems  string           `json:"monitorNewItems,omitempty"`
 	// Language is the series' metadata language. Sonarr v4 has none and
 	// ignores it.
-	Language   *languageRef     `json:"language,omitempty"`
-	AddOptions addSeriesOptions `json:"addOptions,omitempty"`
+	Language   *languageRef      `json:"language,omitempty"`
+	AddOptions *addSeriesOptions `json:"addOptions,omitempty"`
 }
 
 // languageRef names a Sonarr language. Sonarr matches languages by id alone.
@@ -192,7 +196,7 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 		series.Monitored = true
 		series.Seasons = seasons
 		series.MonitorNewItems = "none"
-		series.AddOptions = addSeriesOptions{}
+		series.AddOptions = &addSeriesOptions{}
 	} else if len(req.Seasons) > 0 {
 		seasons, err := monitorOnlySeasons(series.Seasons, req.Seasons)
 		if err != nil {
@@ -206,7 +210,7 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 		series.Monitored = true
 		series.Seasons = seasons
 		series.MonitorNewItems = "none"
-		series.AddOptions = addSeriesOptions{
+		series.AddOptions = &addSeriesOptions{
 			SearchForMissingEpisodes:     search,
 			SearchForCutoffUnmetEpisodes: BoolOption(integration.Options, "search_for_cutoff_unmet", false),
 		}
@@ -215,7 +219,7 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 		// decides the seasons itself.
 		series.Seasons = nil
 		series.MonitorNewItems = ""
-		series.AddOptions = addSeriesOptions{
+		series.AddOptions = &addSeriesOptions{
 			Monitor:                      StringOption(integration.Options, "monitor", DefaultSeriesMonitorPolicy),
 			SearchForMissingEpisodes:     search,
 			SearchForCutoffUnmetEpisodes: BoolOption(integration.Options, "search_for_cutoff_unmet", false),
@@ -346,7 +350,7 @@ func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client
 	changed := !current.Monitored
 	if wholeSeries && current.MonitorNewItems == "none" {
 		policy := StringOption(integration.Options, "monitor", DefaultSeriesMonitorPolicy)
-		if policy == "all" || policy == "recent" || policy == "future" {
+		if monitorsNewSeasons(policy) {
 			raw["monitorNewItems"] = "all"
 			changed = true
 		}

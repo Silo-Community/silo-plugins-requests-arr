@@ -50,10 +50,13 @@ func RecoverOrder(ctx context.Context, r Request, in Instance) (string, error) {
 }
 
 func seriesMonitoringConfirmed(ctx context.Context, client *httpclient.Client, s seriesResource, r Request, in Instance) (bool, error) {
-	if !s.Monitored {
+	if !s.Monitored || s.AddOptions != nil {
 		return false, nil
 	}
 	policy := StringOption(in.Options, "monitor", DefaultSeriesMonitorPolicy)
+	if len(r.Seasons) == 0 && monitorsNewSeasons(policy) && s.MonitorNewItems == "none" {
+		return false, nil
+	}
 	selection, episodes, err := seriesScope(ctx, client, s.ID, s.Seasons, r, policy)
 	if err != nil {
 		return false, err

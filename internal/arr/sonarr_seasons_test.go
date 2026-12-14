@@ -1024,3 +1024,24 @@ func TestSeriesLostAddDoesNotSearchAgain(t *testing.T) {
 		t.Fatalf("recovered %+v %v, commands %v, edits %v %v", result, err, f.commands, f.puts, f.monitorCalls)
 	}
 }
+
+func TestRecoverWholeSeriesWaitsForMonitoring(t *testing.T) {
+	for _, tc := range []struct {
+		name, monitorNewItems string
+		refreshPolls          int
+	}{
+		{"disabled new seasons", "none", 0}, {"refresh pending", "all", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeSonarr(t, true, fakeSeason{Number: 1, Monitored: true, Episodes: 1, FirstAired: "2020-05-01"})
+			f.monitorNewItems, f.refreshPolls = tc.monitorNewItems, tc.refreshPolls
+			server := httptest.NewServer(sonarrV4(f.ServeHTTP))
+			defer server.Close()
+			profile := 7
+			in := Instance{QualityProfileID: &profile, BaseURL: server.URL, APIKeyRef: "sonarr-key", Options: map[string]any{"monitor": "future"}}
+			if id, err := RecoverOrder(t.Context(), Request{MediaType: MediaTypeSeries, TVDBID: &f.tvdbID}, in); err != nil || id != "" {
+				t.Fatalf("incomplete order accepted: %q, %v", id, err)
+			}
+		})
+	}
+}
