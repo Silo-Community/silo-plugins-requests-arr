@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
 )
@@ -250,6 +251,17 @@ func (c *RadarrClient) reuseMovie(ctx context.Context, client *httpclient.Client
 // A queue item covers downloads and imports. Before a release is
 // grabbed, only Radarr's command list can show a search in progress.
 func (c *RadarrClient) ensureSearch(ctx context.Context, client *httpclient.Client, id int) bool {
+	// All three calls share one optional budget. Leave the host time to
+	// receive the existing movie ID even if Radarr never replies.
+	budget := 5 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)-time.Second)
+	}
+	if budget <= 0 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 	queue, err := c.queueDetails(ctx, client, id)
 	if err != nil || queue == nil {
 		return false

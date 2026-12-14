@@ -1,15 +1,19 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	pb "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	"google.golang.org/protobuf/types/known/structpb"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	pb "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 func TestPlanExplicitAndDelegatedArr(t *testing.T) {
@@ -136,7 +140,12 @@ func TestReuseMovieWithUnconfirmedSearch(t *testing.T) {
 		case "GET /api/v3/queue/details", "GET /api/v3/command":
 			_, _ = fmt.Fprint(w, "[]")
 		case "POST /api/v3/command":
-			searches.Add(1)
+			if searches.Add(1) == 1 {
+				// Radarr accepted the command but never replied.
+				_, _ = io.Copy(io.Discard, r.Body)
+				<-r.Context().Done()
+				return
+			}
 			w.WriteHeader(502)
 		default:
 			t.Errorf("unexpected operation %s %s", r.Method, r.URL.Path)
@@ -151,7 +160,19 @@ func TestReuseMovieWithUnconfirmedSearch(t *testing.T) {
 	s := New()
 	op := &pb.FulfillmentOperation{TargetId: "t1", OperationKey: "k1", Job: &pb.FulfillmentJob{ConnectionId: c.Id, VariantId: "standard", Settings: c.Config}}
 	ops := []*pb.FulfillmentOperation{op}
-	res, err := s.Submit(t.Context(), &pb.SubmitRequest{Request: d, Connections: cs, Operations: ops})
+	sub := &pb.SubmitRequest{Request: d, Connections: cs, Operations: ops}
+	short, done := context.WithTimeout(t.Context(), 750*time.Millisecond)
+	defer done()
+	skipped, err := s.Submit(short, sub)
+	if err != nil || len(skipped.GetResults()) != 1 || skipped.Results[0].GetDiagnostic().GetCode() != "search_unconfirmed" || skipped.Results[0].ExternalId != "91" || searches.Load() != 0 || short.Err() != nil {
+		t.Fatalf("insufficient search budget: %v, %v; searches %d", skipped, err, searches.Load())
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer cancel()
+	res, err := s.Submit(ctx, sub)
+	if ctx.Err() != nil {
+		t.Fatalf("optional search exhausted the RPC deadline: %v", ctx.Err())
+	}
 	if err != nil || len(res.GetResults()) != 1 || res.Results[0].Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ALREADY_PRESENT || res.Results[0].GetDiagnostic().GetCode() != "search_unconfirmed" || res.Results[0].ExternalId != "91" || searches.Load() != 1 {
 		t.Fatalf("submit: %v, %v; searches %d", res, err, searches.Load())
 	}
