@@ -228,8 +228,17 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 		}
 	}
 
+	// A dated add leaves all episodes unmonitored. Keep time to find the
+	// series and finish setup if Sonarr creates it but its reply stalls.
+	postCtx := ctx
+	if deadline, ok := ctx.Deadline(); byAirDate && ok {
+		reserve := min(5*time.Second, time.Until(deadline)/2)
+		var cancel context.CancelFunc
+		postCtx, cancel = context.WithDeadline(ctx, deadline.Add(-reserve))
+		defer cancel()
+	}
 	var created seriesResource
-	if postErr := client.PostJSON(ctx, "/api/v3/series", series, &created); postErr != nil {
+	if postErr := client.PostJSON(postCtx, "/api/v3/series", series, &created); postErr != nil {
 		// The series may have been added between the preflight lookup and POST,
 		// or the POST may have succeeded even though its response was lost.
 		// Recover either case without hiding a genuine add failure.
@@ -241,8 +250,8 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 			}
 			// A dated add never requested monitoring or a search. Even if
 			// the POST reply was lost, its matched episodes still need both.
-			status, rejected := errors.AsType[*httpclient.StatusError](postErr)
-			if byAirDate && (!rejected || status.StatusCode >= 500) {
+			_, rejected := errors.AsType[*httpclient.StatusError](postErr)
+			if byAirDate && (!rejected || temporarySonarrError(postErr)) {
 				return c.reuseSeries(ctx, client, existing, req, integration)
 			}
 			if !integration.matchesChoices(existing.QualityProfileID, existing.RootFolderPath) {
@@ -332,6 +341,16 @@ func noRequestedSeasonError(requested []int) error {
 	return fmt.Errorf("sonarr: the series has none of the requested seasons (%s) yet", joinInts(requested))
 }
 
+// Once a series is identified, pre-monitoring reads can safely time out
+// with ErrStillAdding. Leave the host time to receive that reply. Never
+// convert a timeout from a monitoring or search write into an automatic retry.
+func seriesReadContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok {
+		return context.WithDeadline(ctx, deadline.Add(-time.Second))
+	}
+	return context.WithCancel(ctx)
+}
+
 // finishSeriesAdd configures a successfully added series. An add with air
 // dates postponed monitoring and searches until Sonarr listed the episodes.
 // Otherwise the POST already requested them, even if its body was empty.
@@ -345,12 +364,17 @@ func (c *SonarrClient) finishSeriesAdd(ctx context.Context, client *httpclient.C
 	selection := seasonSelection{whole: req.Seasons}
 	var episodes []episodeResource
 	if datedSeasons(req) {
-		added, err := c.waitUntilAdded(ctx, client, existing.ID)
+		readCtx, cancel := seriesReadContext(ctx)
+		defer cancel()
+		added, err := c.waitUntilAdded(readCtx, client, existing.ID)
+		if readCtx.Err() != nil && ctx.Err() == nil {
+			return FulfillmentResult{}, ErrStillAdding
+		}
 		if err != nil {
 			return FulfillmentResult{}, err
 		}
-		episodes, err = regularEpisodes(ctx, client, existing.ID, added)
-		if temporarySonarrError(err) && ctx.Err() == nil {
+		episodes, err = regularEpisodes(readCtx, client, existing.ID, added)
+		if (readCtx.Err() != nil || temporarySonarrError(err)) && ctx.Err() == nil {
 			return FulfillmentResult{}, ErrStillAdding
 		}
 		if err != nil {
@@ -370,7 +394,14 @@ func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client
 	requested := selection.whole
 	path := "/api/v3/series/" + strconv.Itoa(seriesID)
 	var raw map[string]any
-	if err := client.GetJSON(ctx, path, &raw); err != nil {
+	readCtx, cancel := seriesReadContext(ctx)
+	err := client.GetJSON(readCtx, path, &raw)
+	expired := readCtx.Err() != nil
+	cancel()
+	if expired && ctx.Err() == nil {
+		return ErrStillAdding
+	}
+	if err != nil {
 		return err
 	}
 	var current seriesResource

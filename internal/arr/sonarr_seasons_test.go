@@ -315,13 +315,17 @@ func (f *fakeSonarr) submitRequest(t *testing.T, req Request, options map[string
 // submitWith submits req to the fake behind server, polling for Sonarr to
 // finish adding a new series every millisecond.
 func (f *fakeSonarr) submitWith(server *httptest.Server, req Request, options map[string]any) (FulfillmentResult, error) {
+	return f.submitWithContext(context.Background(), server, req, options)
+}
+
+func (f *fakeSonarr) submitWithContext(ctx context.Context, server *httptest.Server, req Request, options map[string]any) (FulfillmentResult, error) {
 	qualityProfileID := 3
 	tvdbID := f.tvdbID
 	req.MediaType, req.TVDBID, req.Title = MediaTypeSeries, &tvdbID, "Game of Thrones"
 	client := NewSonarrClient(server.Client())
 	client.addPoll = time.Millisecond
 	client.addWait = f.addWait
-	return client.SubmitSeries(context.Background(), req, Instance{
+	return client.SubmitSeries(ctx, req, Instance{
 		Kind:             "sonarr",
 		BaseURL:          server.URL,
 		APIKeyRef:        "sonarr-key",
@@ -1093,22 +1097,55 @@ func TestSeriesConcurrentSeasonAdd(t *testing.T) {
 }
 
 func TestSeriesLostDatedAddFinishesSetup(t *testing.T) {
-	f := splitCour(t, false)
-	f.refreshPolls = 1
-	server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == "/api/v3/series" {
-			f.ServeHTTP(httptest.NewRecorder(), r)
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		f.ServeHTTP(w, r)
-	}))
-	defer server.Close()
-	result, err := f.submitWith(server, tmdbSeasonOne, nil)
-	if err != nil || result.ExternalID != "24" || f.posted["addOptions"].(map[string]any)["searchForMissingEpisodes"] != false ||
-		!maps.Equal(f.seasonMonitored(), map[int]bool{0: false, 1: true, 2: true, 3: false}) ||
-		len(f.commands) != 1 || f.commands[0]["name"] != "EpisodeSearch" || len(episodeIDs(f.commands[0])) != 24 {
-		t.Fatalf("recovered %+v %v, commands %v, seasons %v", result, err, f.commands, f.seasonMonitored())
+	for _, status := range []int{http.StatusBadGateway, http.StatusRequestTimeout, http.StatusTooManyRequests, 0} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			f := splitCour(t, false)
+			f.refreshPolls = 1
+			server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/api/v3/series" {
+					f.ServeHTTP(httptest.NewRecorder(), r)
+					if status == 0 {
+						// Sonarr applied the add, but the reply stalls beyond the POST deadline.
+						<-r.Context().Done()
+						return
+					}
+					w.WriteHeader(status)
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			result, err := f.submitWithContext(ctx, server, tmdbSeasonOne, nil)
+			if ctx.Err() != nil || err != nil || result.ExternalID != "24" || f.posted["addOptions"].(map[string]any)["searchForMissingEpisodes"] != false ||
+				!maps.Equal(f.seasonMonitored(), map[int]bool{0: false, 1: true, 2: true, 3: false}) ||
+				len(f.commands) != 1 || f.commands[0]["name"] != "EpisodeSearch" || len(episodeIDs(f.commands[0])) != 24 {
+				t.Fatalf("recovered %+v %v, commands %v, seasons %v", result, err, f.commands, f.seasonMonitored())
+			}
+		})
+	}
+}
+
+func TestDatedSeriesSetupLeavesTimeToRetry(t *testing.T) {
+	for _, path := range []string{"/api/v3/series/24", "/api/v3/episode"} {
+		t.Run(path, func(t *testing.T) {
+			f := splitCour(t, false)
+			server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == path {
+					<-r.Context().Done()
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+			defer cancel()
+			_, err := f.submitWithContext(ctx, server, tmdbSeasonOne, nil)
+			if !errors.Is(err, ErrStillAdding) || ctx.Err() != nil || f.seriesID != 24 || len(f.puts)+len(f.monitorCalls)+len(f.commands) != 0 {
+				t.Fatalf("setup returned %v with parent %v, series %d, writes %v %v %v", err, ctx.Err(), f.seriesID, f.puts, f.monitorCalls, f.commands)
+			}
+		})
 	}
 }
 

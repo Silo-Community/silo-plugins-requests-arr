@@ -80,13 +80,18 @@ func (c *SonarrClient) reuseSeries(ctx context.Context, client *httpclient.Clien
 	if len(req.Seasons) == 0 && !IsSeriesMonitorPolicy(policy) {
 		return FulfillmentResult{}, fmt.Errorf("sonarr: invalid monitor policy %q", policy)
 	}
-	seasons, err := c.waitUntilAdded(ctx, client, existing.ID)
+	readCtx, cancel := seriesReadContext(ctx)
+	defer cancel()
+	seasons, err := c.waitUntilAdded(readCtx, client, existing.ID)
+	if readCtx.Err() != nil && ctx.Err() == nil {
+		return FulfillmentResult{}, ErrStillAdding
+	}
 	if err != nil {
 		return FulfillmentResult{}, err
 	}
-	selection, episodes, err := seriesScope(ctx, client, existing.ID, seasons, req, policy, existing.Status)
+	selection, episodes, err := seriesScope(readCtx, client, existing.ID, seasons, req, policy, existing.Status)
 	if err != nil {
-		if temporarySonarrError(err) && ctx.Err() == nil {
+		if (readCtx.Err() != nil || temporarySonarrError(err)) && ctx.Err() == nil {
 			return FulfillmentResult{}, ErrStillAdding
 		}
 		return FulfillmentResult{}, err
