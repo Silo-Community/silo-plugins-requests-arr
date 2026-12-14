@@ -11,8 +11,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
 )
 
 // fakeSeason is one season of a fake Sonarr series. Files counts the aired
@@ -1066,7 +1069,13 @@ func TestSeriesConcurrentSeasonAdd(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeSonarr(t, false, fakeSeason{Number: 1, Monitored: true, Episodes: 2, FirstAired: "2020-05-01"}, fakeSeason{Number: 2, Episodes: 2, FirstAired: "2021-05-01"}, fakeSeason{Number: 3, Episodes: 2, FirstAired: "2022-05-01"})
+			var lookups atomic.Int32
 			server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+				// The series is still invisible on the first read after the POST.
+				if tc.reuse && r.Method == http.MethodGet && r.URL.Path == "/api/v3/series" && lookups.Add(1) == 2 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
 				if r.Method == http.MethodPost && r.URL.Path == "/api/v3/series" {
 					// Season 1 won a simultaneous add. Its refresh is still running.
 					f.mu.Lock()
@@ -1101,7 +1110,13 @@ func TestSeriesLostDatedAddFinishesSetup(t *testing.T) {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			f := splitCour(t, false)
 			f.refreshPolls = 1
+			var lookups atomic.Int32
 			server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+				// The series is still invisible on the first read after the POST.
+				if status == 0 && r.Method == http.MethodGet && r.URL.Path == "/api/v3/series" && lookups.Add(1) == 2 {
+					_, _ = w.Write([]byte("[]"))
+					return
+				}
 				if r.Method == http.MethodPost && r.URL.Path == "/api/v3/series" {
 					f.ServeHTTP(httptest.NewRecorder(), r)
 					if status == 0 {
@@ -1122,6 +1137,38 @@ func TestSeriesLostDatedAddFinishesSetup(t *testing.T) {
 				!maps.Equal(f.seasonMonitored(), map[int]bool{0: false, 1: true, 2: true, 3: false}) ||
 				len(f.commands) != 1 || f.commands[0]["name"] != "EpisodeSearch" || len(episodeIDs(f.commands[0])) != 24 {
 				t.Fatalf("recovered %+v %v, commands %v, seasons %v", result, err, f.commands, f.seasonMonitored())
+			}
+		})
+	}
+}
+
+func TestDatedAddNeverAppears(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		retry  bool
+	}{
+		{"duplicate", http.StatusBadRequest, true},
+		{"ambiguous", http.StatusTooManyRequests, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := splitCour(t, false)
+			var posts atomic.Int32
+			server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/api/v3/series" {
+					posts.Add(1)
+					http.Error(w, `[{"errorCode":"SeriesExistsValidator"}]`, tc.status)
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 1300*time.Millisecond)
+			defer cancel()
+			_, err := f.submitWithContext(ctx, server, tmdbSeasonOne, nil)
+			_, definitive := errors.AsType[*httpclient.StatusError](err)
+			if err == nil || definitive || errors.Is(err, ErrStillAdding) != tc.retry || ctx.Err() != nil || posts.Load() != 1 || len(f.puts)+len(f.monitorCalls)+len(f.commands) != 0 {
+				t.Fatalf("got %v with parent %v, posts %d, writes %v %v %v", err, ctx.Err(), posts.Load(), f.puts, f.monitorCalls, f.commands)
 			}
 		})
 	}

@@ -239,21 +239,25 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 	}
 	var created seriesResource
 	if postErr := client.PostJSON(postCtx, "/api/v3/series", series, &created); postErr != nil {
-		// The series may have been added between the preflight lookup and POST,
-		// or the POST may have succeeded even though its response was lost.
-		// Recover either case without hiding a genuine add failure.
+		// A duplicate never applied our settings. A dated add requested
+		// neither monitoring nor search, even if its reply was lost.
+		status, rejected := errors.AsType[*httpclient.StatusError](postErr)
+		duplicate := duplicateSeries(postErr)
+		if duplicate || byAirDate && (!rejected || temporarySonarrError(postErr)) {
+			if existing, found := c.waitForSeriesID(ctx, client, *req.TVDBID); found {
+				return c.reuseSeries(ctx, client, existing, req, integration)
+			}
+			if duplicate {
+				return FulfillmentResult{}, ErrStillAdding
+			}
+			// The router normally treats a 429 as a definitive rejection.
+			// An intermediary may have returned it after the add was submitted.
+			if rejected && status.StatusCode == http.StatusTooManyRequests {
+				return FulfillmentResult{}, errors.New("sonarr: could not confirm the series add after rate limiting")
+			}
+			return FulfillmentResult{}, postErr
+		}
 		if existing, found, lookupErr := c.findSeriesByTVDBID(ctx, client, *req.TVDBID); lookupErr == nil && found {
-			// A rejected duplicate never applied this request's seasons.
-			// Wait for the winning add before extending its monitoring.
-			if duplicateSeries(postErr) {
-				return c.reuseSeries(ctx, client, existing, req, integration)
-			}
-			// A dated add never requested monitoring or a search. Even if
-			// the POST reply was lost, its matched episodes still need both.
-			_, rejected := errors.AsType[*httpclient.StatusError](postErr)
-			if byAirDate && (!rejected || temporarySonarrError(postErr)) {
-				return c.reuseSeries(ctx, client, existing, req, integration)
-			}
 			if !integration.matchesChoices(existing.QualityProfileID, existing.RootFolderPath) {
 				return FulfillmentResult{}, ErrChoiceConflict
 			}

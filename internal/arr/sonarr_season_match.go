@@ -166,6 +166,26 @@ func regularEpisodes(ctx context.Context, client *httpclient.Client, seriesID in
 	return out, nil
 }
 
+// Sonarr may still be committing the series when the POST times out.
+// Retry only the TVDB lookup, leaving time to return the submission result.
+func (c *SonarrClient) waitForSeriesID(ctx context.Context, client *httpclient.Client, tvdbID int) (seriesResource, bool) {
+	readCtx, cancel := seriesReadContext(ctx)
+	defer cancel()
+	waitCtx, stop := context.WithTimeout(readCtx, 3500*time.Millisecond)
+	defer stop()
+	for {
+		series, found, err := c.findSeriesByTVDBID(waitCtx, client, tvdbID)
+		if found || err != nil && !temporarySonarrError(err) {
+			return series, found
+		}
+		select {
+		case <-waitCtx.Done():
+			return seriesResource{}, false
+		case <-time.After(cmp.Or(c.addPoll, defaultAddPoll)):
+		}
+	}
+}
+
 // waitUntilAdded waits for Sonarr to finish adding a new series and returns
 // its seasons. Sonarr lists the episodes before it has finished: matching
 // then could see a partly written list, and its post-add handling writes back
