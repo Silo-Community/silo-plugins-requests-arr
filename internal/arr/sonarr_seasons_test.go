@@ -1045,3 +1045,47 @@ func TestRecoverWholeSeriesWaitsForMonitoring(t *testing.T) {
 		})
 	}
 }
+
+func TestSeriesConcurrentSeasonAdd(t *testing.T) {
+	const duplicate = `[{"propertyName":"TvdbId","errorCode":"SeriesExistsValidator","attemptedValue":121361}]`
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		reuse  bool
+	}{
+		{"duplicate series", 400, duplicate, true},
+		{"uncertain response", 502, duplicate, false},
+		{"different validation error", 400, `[{"errorCode":"RootFolderExistsValidator"}]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeSonarr(t, false, fakeSeason{Number: 1, Monitored: true, Episodes: 2, FirstAired: "2020-05-01"}, fakeSeason{Number: 2, Episodes: 2, FirstAired: "2021-05-01"}, fakeSeason{Number: 3, Episodes: 2, FirstAired: "2022-05-01"})
+			server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/api/v3/series" {
+					// Season 1 won a simultaneous add. Its refresh is still running.
+					f.mu.Lock()
+					f.seriesID = 24
+					f.resetEpisodes()
+					f.refreshPolls = 1
+					f.mu.Unlock()
+					http.Error(w, tc.body, tc.status)
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			result, err := f.submitWith(server, Request{Seasons: []int{2}}, nil)
+			if !tc.reuse {
+				if err == nil || len(f.commands)+len(f.puts)+len(f.monitorCalls) != 0 {
+					t.Fatalf("expected read-only failure: %v, commands %v, edits %v %v", err, f.commands, f.puts, f.monitorCalls)
+				}
+				return
+			}
+			if err != nil || result.ExternalID != "24" || result.ExternalStatus != EntryReused ||
+				!maps.Equal(f.seasonMonitored(), map[int]bool{1: true, 2: true, 3: false}) ||
+				len(f.commands) != 1 || !slices.Equal(episodeIDs(f.commands[0]), []int{103, 104}) {
+				t.Fatalf("recovered %+v %v, commands %v, seasons %v", result, err, f.commands, f.seasonMonitored())
+			}
+		})
+	}
+}

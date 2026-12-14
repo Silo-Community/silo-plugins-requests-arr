@@ -3,6 +3,7 @@ package arr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -232,6 +233,11 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 		// or the POST may have succeeded even though its response was lost.
 		// Recover either case without hiding a genuine add failure.
 		if existing, found, lookupErr := c.findSeriesByTVDBID(ctx, client, *req.TVDBID); lookupErr == nil && found {
+			// A rejected duplicate never applied this request's seasons.
+			// Wait for the winning add before extending its monitoring.
+			if duplicateSeries(postErr) {
+				return c.reuseSeries(ctx, client, existing, req, integration)
+			}
 			if !integration.matchesChoices(existing.QualityProfileID, existing.RootFolderPath) {
 				return FulfillmentResult{}, ErrChoiceConflict
 			}
@@ -265,6 +271,28 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 		return c.finishSeriesAdd(ctx, client, created, req, integration)
 	}
 	return resultFromSeries(created), nil
+}
+
+// A matching TVDB ID alone cannot distinguish a concurrent add from a
+// lost acknowledgement. Sonarr marks an actual duplicate with a validator
+// code independent of the localized error message.
+func duplicateSeries(err error) bool {
+	status, ok := errors.AsType[*httpclient.StatusError](err)
+	if !ok || status.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	var failures []struct {
+		ErrorCode string `json:"errorCode"`
+	}
+	if json.Unmarshal([]byte(status.Body), &failures) != nil {
+		return false
+	}
+	for _, failure := range failures {
+		if failure.ErrorCode == "SeriesExistsValidator" {
+			return true
+		}
+	}
+	return false
 }
 
 // searchOnAdd reports whether the connection searches for what it adds.
