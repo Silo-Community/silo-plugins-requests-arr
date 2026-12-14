@@ -51,7 +51,7 @@ func (c *RadarrClient) ListMovieIntegrationOptions(ctx context.Context, integrat
 	if err != nil {
 		return nil, err
 	}
-	qualityProfiles, err := ListQualityProfiles(ctx, client)
+	qualityProfiles, err := ListQualityProfiles(ctx, client, nil)
 	if err != nil {
 		return nil, err
 	}

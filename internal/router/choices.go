@@ -21,11 +21,11 @@ func requestFields() []*pb.AdminFormField {
 
 // Use stable folder paths only between Silo and Arr. The public label never
 // contains the directory layout, free space, or other server details.
-func loadRequestFields(ctx context.Context, in arr.Instance, fields []*pb.AdminFormField) error {
+func loadRequestFields(ctx context.Context, in arr.Instance, fields []*pb.AdminFormField, uhd *bool) error {
 	ctx, cancel := context.WithTimeout(ctx, validateDetectTimeout)
 	defer cancel()
 	client := httpclient.New(in.BaseURL, in.APIKeyRef, nil)
-	profiles, err := arr.ListQualityProfiles(ctx, client)
+	profiles, err := arr.ListQualityProfiles(ctx, client, uhd)
 	if err != nil {
 		return err
 	}
@@ -53,7 +53,7 @@ func describeRequestFields(ctx context.Context, req *pb.DescribeConnectionReques
 	if a == nil {
 		return
 	}
-	if err := loadRequestFields(ctx, in, fields); err != nil {
+	if err := loadRequestFields(ctx, in, fields, &in.Is4K); err != nil {
 		d.Diagnostics = []*pb.FulfillmentDiagnostic{{Code: "options", Message: "Could not check the server options.", Retryable: true}}
 		return
 	}
@@ -78,9 +78,18 @@ func applyChoices(ctx context.Context, in arr.Instance, choices map[string]any, 
 		return
 	}
 	fields := requestFields()
-	if err := loadRequestFields(ctx, in, fields); err != nil {
+	tier := &in.Is4K
+	if settings["locked_profile"] == true {
+		tier = nil
+	}
+	if err := loadRequestFields(ctx, in, fields, tier); err != nil {
 		v.Diagnostics = []*pb.FulfillmentDiagnostic{{Code: "options", Message: "Could not check the server options.", Retryable: true}}
 		return
+	}
+	if _, chosen := choices["quality_profile_id"]; !chosen {
+		// Submit also checks that the locked ID still exists. Keep it
+		// separate from a profile the user explicitly chose.
+		settings["locked_profile"] = true
 	}
 	for _, f := range fields {
 		value, ok := choices[f.Key]

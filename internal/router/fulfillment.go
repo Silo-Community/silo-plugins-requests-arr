@@ -269,6 +269,7 @@ func operationInstance(cs []*pb.RouterConnection, j *pb.FulfillmentJob, r arr.Re
 		// the approved plan. A later preset edit must not change this order.
 		in := instanceFromConnection(&pb.RouterConnection{Id: c.Id, BaseUrl: c.BaseUrl, ApiKey: c.ApiKey, Config: j.Settings})
 		in.Kind = current.Kind
+		in.Is4K = current.Is4K
 		return in, in.QualityProfileID != nil && *in.QualityProfileID > 0 && in.RootFolder != ""
 	}
 	return arr.Instance{}, false
@@ -288,7 +289,7 @@ func (*Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitRes
 		}
 		if op.Job.Settings.GetFields()["validate_choices"].GetBoolValue() {
 			v := &pb.ValidateDestinationResponse{FieldErrors: map[string]string{}}
-			applyChoices(ctx, in, map[string]any{"root_folder": in.RootFolder, "quality_profile_id": itoa(*in.QualityProfileID)}, map[string]any{}, v)
+			applyChoices(ctx, in, map[string]any{"root_folder": in.RootFolder, "quality_profile_id": itoa(*in.QualityProfileID)}, op.Job.Settings.AsMap(), v)
 			if len(v.Diagnostics) > 0 {
 				result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_RETRYABLE
 				result.Diagnostic = v.Diagnostics[0]

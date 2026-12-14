@@ -67,6 +67,7 @@ func TestArrRequestOptions(t *testing.T) {
 
 func TestArrChoiceSubmission(t *testing.T) {
 	var stale atomic.Bool
+	var changed atomic.Bool
 	var writes atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -77,7 +78,11 @@ func TestArrChoiceSubmission(t *testing.T) {
 				fmt.Fprint(w, `[{"id":2,"name":"Balanced"}]`)
 				return
 			}
-			fmt.Fprint(w, `[{"id":2,"name":"Balanced"},{"id":7,"name":"High"}]`)
+			resolution := 2160
+			if changed.Load() {
+				resolution = 1080
+			}
+			_, _ = fmt.Fprintf(w, `[{"id":2,"name":"Balanced"},{"id":7,"name":"High","items":[{"allowed":true,"quality":{"resolution":%d}}]}]`, resolution)
 		case "/api/v3/movie/lookup/tmdb":
 			fmt.Fprint(w, `{"tmdbId":123}`)
 		case "/api/v3/movie":
@@ -96,9 +101,9 @@ func TestArrChoiceSubmission(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	c := sibConn("cinema", map[string]any{"service_kind": "radarr", "root_folder": "/films", "quality_profile_id": 2})
+	c := sibConn("cinema", map[string]any{"service_kind": "radarr", "is_4k": true, "root_folder": "/films", "quality_profile_id": 2})
 	c.BaseUrl, c.ApiKey = srv.URL, "test"
-	a := &pb.FulfillmentAction{Id: "films", ConnectionId: c.Id, VariantId: "standard"}
+	a := &pb.FulfillmentAction{Id: "films", ConnectionId: c.Id, VariantId: "uhd"}
 	req := &pb.PlanRequest{Request: &pb.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "123"}}, Connections: []*pb.RouterConnection{c}, Actions: []*pb.FulfillmentAction{a}}
 	s := New()
 	for _, bad := range []map[string]any{{"root_folder": "/missing"}, {"quality_profile_id": "9"}, {"quality_profile_id": 7}, {"service_kind": "sonarr"}} {
@@ -117,10 +122,77 @@ func TestArrChoiceSubmission(t *testing.T) {
 	if err != nil || out.Results[0].ExternalId != "91" || writes.Load() != 1 {
 		t.Fatalf("submit %v: %v", out, err)
 	}
+	changed.Store(true)
+	sub.Operations[0].TargetId, sub.Operations[0].OperationKey = "changed", "changed"
+	out, err = s.Submit(t.Context(), sub)
+	if err != nil || out.Results[0].Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED || writes.Load() != 1 {
+		t.Fatalf("profile changed resolution before submit %v: %v", out, err)
+	}
+	if updated, err := s.Plan(t.Context(), req); err != nil || len(updated.GetJobs()) != 0 || len(updated.GetOmissions()) != 1 {
+		t.Fatalf("profile incompatible with requested version accepted: %v: %v", updated, err)
+	}
+	// Changing just a folder must not reinterpret a locked route override
+	// as an explicit profile choice. Still recheck the profile's existence.
+	a.Overrides, _ = structpb.NewStruct(map[string]any{"quality_profile_id": 7})
+	a.Choices, _ = structpb.NewStruct(map[string]any{"root_folder": "/foreign"})
+	folderPlan, err := s.Plan(t.Context(), req)
+	if err != nil || len(folderPlan.GetJobs()) != 1 {
+		t.Fatalf("folder-only plan %v: %v", folderPlan, err)
+	}
+	sub.Operations[0] = &pb.FulfillmentOperation{TargetId: "folder", OperationKey: "folder", Job: folderPlan.Jobs[0]}
+	out, err = s.Submit(t.Context(), sub)
+	if err != nil || out.Results[0].ExternalId != "91" || writes.Load() != 2 {
+		t.Fatalf("folder-only choice changed the locked profile %v: %v", out, err)
+	}
 	stale.Store(true)
 	sub.Operations[0].TargetId, sub.Operations[0].OperationKey = "t2", "o2"
 	out, err = s.Submit(t.Context(), sub)
-	if err != nil || out.Results[0].Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED || writes.Load() != 1 {
+	if err != nil || out.Results[0].Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED || writes.Load() != 2 {
 		t.Fatalf("stale profile submitted %v: %v", out, err)
+	}
+}
+
+func TestRequestProfilesRespectAllowedQualities(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/rootfolder":
+			_, _ = fmt.Fprint(w, `[{"path":"/library"}]`)
+		case "/api/v3/qualityprofile":
+			_, _ = fmt.Fprint(w, `[
+				{"id":1,"name":"4K","items":[{"allowed":true,"quality":{"resolution":1080}},{"allowed":false,"quality":{"resolution":2160}}]},
+				{"id":2,"name":"HD","items":[{"allowed":true,"items":[{"allowed":true,"quality":{"resolution":2160}},{"allowed":false,"quality":{"resolution":720}}]},{"allowed":false,"items":[{"allowed":true,"quality":{"resolution":1080}}]}]},
+				{"id":3,"name":"Mixed","items":[{"allowed":true,"quality":{"resolution":2160}},{"allowed":true,"quality":{"resolution":720}}]},
+				{"id":4,"name":"Unavailable metadata"},
+				{"id":5,"name":"Incomplete","items":[{"allowed":true,"quality":{"resolution":0}},{"allowed":true,"quality":{"resolution":720}}]},
+				{"id":6,"name":"Unknown resolution","items":[{"allowed":true,"quality":{"resolution":0}}]}
+			]`)
+		default:
+			t.Errorf("unexpected probe %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	s := New()
+	for _, tc := range []struct {
+		kind, media, version, want string
+	}{
+		{"sonarr", "series", "standard", "13456"},
+		{"radarr", "movie", "uhd", "2346"},
+	} {
+		c := sibConn("arr", map[string]any{"service_kind": tc.kind, "is_4k": tc.version == "uhd", "quality_profile_id": 1, "root_folder": "/library"})
+		c.BaseUrl, c.ApiKey = srv.URL, "key"
+		a := &pb.FulfillmentAction{ConnectionId: c.Id, VariantId: tc.version}
+		d, err := s.DescribeConnection(t.Context(), &pb.DescribeConnectionRequest{MediaType: tc.media, Connection: c, Action: a})
+		if err != nil || fulfillment.ValidateDescription(d) != nil || len(d.Diagnostics) != 0 {
+			t.Fatalf("description %v: %v", d, err)
+		}
+		for _, fields := range [][]*pb.AdminFormField{d.RequesterFields, d.ApproverFields} {
+			var got string
+			for _, o := range fields[0].Options {
+				got += o.Value
+			}
+			if got != tc.want {
+				t.Errorf("%s selectable profiles %s, want %s", tc.kind, got, tc.want)
+			}
+		}
 	}
 }
