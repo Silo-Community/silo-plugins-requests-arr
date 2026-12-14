@@ -38,7 +38,7 @@ if that episode starts a Sonarr season. Without a match or both pieces of
 information, it uses the season number. Specials always use season 0.
 
 Starting at the premiere, the plugin counts the requested number of
-regular episodes in air date order. It uses a season search when the
+regular episodes in air date order. It sets season flags when the
 request covers a full Sonarr season. For part of a season, it monitors
 only the matched episodes and searches for those still missing. For
 example, if a 60-episode request spans three Sonarr seasons of 24 episodes,
@@ -51,8 +51,15 @@ the third. People still request seasons in Silo.
 - If Sonarr is still adding the series and no target succeeded, Silo can
   retry the submission. When another quality already succeeded, an admin
   may need to retry the failed quality.
-- Existing series keep their other monitoring settings. The plugin skips
-  searches for complete seasons and honors the connection's search setting.
+- On an existing series the plugin restores monitoring for the requested
+  seasons and episodes without turning off other monitoring. A whole-series
+  request follows the connection's Monitor policy. Recent includes the
+  previous 90 days and future episodes. Specials require an explicit request.
+  A conflicting profile or folder choice stops the request before any edit.
+- With Search on add enabled, the plugin searches only for missing, aired
+  episodes outside the download queue and active searches. If it cannot
+  confirm that search, Silo records a warning alongside the reused series ID.
+  Status checks and recovery after a lost add response never issue searches.
 - Only the selected seasons and episodes count toward progress and completion.
   If Sonarr later lists a missing, aired episode that it isn't monitoring,
   the plugin flags the target for an admin to retry.

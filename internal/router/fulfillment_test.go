@@ -74,6 +74,8 @@ func TestExecuteArrOrderWithFrozenSettings(t *testing.T) {
 					fmt.Fprint(w, `{"tmdbId":42}`)
 				case "/api/v3/series/lookup":
 					fmt.Fprint(w, `[{"tvdbId":42,"seasons":[{"seasonNumber":1},{"seasonNumber":2}]}]`)
+				case "/api/v3/episode":
+					_, _ = fmt.Fprint(w, `[{"id":11,"seasonNumber":1,"monitored":true}]`)
 				case "/api/v3/queue/details":
 					fmt.Fprint(w, "[]")
 				case "/api/v3/" + path + "/91":
@@ -214,5 +216,40 @@ func TestReuseUnmonitoredMovieKeepsConnectionPolicy(t *testing.T) {
 	res, err := s.Submit(t.Context(), &pb.SubmitRequest{Request: d, Connections: cs, Operations: []*pb.FulfillmentOperation{{TargetId: "t1", OperationKey: "k1", Job: plan.Jobs[0]}}})
 	if err != nil || len(res.GetResults()) != 1 || res.Results[0].Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ALREADY_PRESENT || res.Results[0].ExternalId != "91" {
 		t.Fatalf("submit: %v, %v", res, err)
+	}
+}
+
+func TestReuseSonarrSpecialWithUnconfirmedSearch(t *testing.T) {
+	var searches atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const series = `{"id":91,"tvdbId":42,"qualityProfileId":1,"monitored":true,"seasons":[{"seasonNumber":0,"monitored":true},{"seasonNumber":1,"monitored":false}]}`
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v3/series":
+			_, _ = fmt.Fprint(w, "["+series+"]")
+		case "GET /api/v3/series/91":
+			_, _ = fmt.Fprint(w, series)
+		case "GET /api/v3/episode":
+			if r.URL.Query().Get("seasonNumber") != "0" {
+				t.Errorf("unrelated episodes queried %s", r.URL)
+			}
+			_, _ = fmt.Fprint(w, `[{"id":22,"seasonNumber":0,"monitored":true,"airDate":"2000-01-01"}]`)
+		case "GET /api/v3/queue/details", "GET /api/v3/command":
+			_, _ = fmt.Fprint(w, "[]")
+		case "POST /api/v3/command":
+			searches.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		default:
+			t.Errorf("unexpected operation %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := sibConn("shows", map[string]any{"service_kind": "sonarr", "root_folder": "/tv", "quality_profile_id": 1})
+	c.BaseUrl, c.ApiKey = srv.URL, "key"
+	req := &pb.RequestDescriptor{MediaType: "series", ExternalIds: map[string]string{"tvdb": "42"}, Seasons: []int32{0}}
+	op := &pb.FulfillmentOperation{TargetId: "t1", OperationKey: "order", Job: &pb.FulfillmentJob{ConnectionId: c.Id, VariantId: "standard", Settings: c.Config}}
+	res, err := New().Submit(t.Context(), &pb.SubmitRequest{Request: req, Connections: []*pb.RouterConnection{c}, Operations: []*pb.FulfillmentOperation{op}})
+	if err != nil || len(res.GetResults()) != 1 || res.Results[0].Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ALREADY_PRESENT || res.Results[0].ExternalId != "91" || res.Results[0].GetDiagnostic().GetCode() != "search_unconfirmed" || searches.Load() != 1 {
+		t.Fatalf("uncertain search: %v %v %d", res, err, searches.Load())
 	}
 }

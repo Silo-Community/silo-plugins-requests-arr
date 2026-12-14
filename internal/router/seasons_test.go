@@ -116,12 +116,16 @@ func TestFulfillDatedSeasonsPreservesSuccessfulTier(t *testing.T) {
 					{"id":4,"seasonNumber":2,"monitored":true,"airDate":"2024-02-03"}
 				]`))
 			}
-		case "/hd/api/v3/command":
-			var command struct{ SeasonNumber int }
+		case "/hd/api/v3/queue/details", "/hd/api/v3/command":
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte("[]"))
+				return
+			}
+			var command struct{ EpisodeIDs []int }
 			if err := json.NewDecoder(r.Body).Decode(&command); err != nil {
 				t.Error(err)
 			}
-			searches = append(searches, command.SeasonNumber)
+			searches = append(searches, command.EpisodeIDs...)
 		case "/uhd/api/v3/series":
 			if r.Method == http.MethodPost {
 				w.WriteHeader(http.StatusCreated) // ID not visible yet.
@@ -148,11 +152,11 @@ func TestFulfillDatedSeasonsPreservesSuccessfulTier(t *testing.T) {
 		Qualities:   []*pluginv1.RequestedQuality{{Id: "1080p"}, {Id: "2160p", Is4K: true}},
 	}
 	resp, err := New().Fulfill(t.Context(), req)
-	if err != nil || len(resp.GetTargets()) != 2 || resp.Targets[0].ExternalId != "24" || resp.Targets[1].Status != "failed" {
+	if err != nil || len(resp.GetTargets()) != 2 || resp.Targets[0].ExternalId != "24" || resp.Targets[0].ExternalStatus != "existing" || resp.Targets[1].Status != "failed" {
 		t.Errorf("mixed result = %v, %v", resp, err)
 	}
-	if !slices.Equal(searches, []int{1, 2}) {
-		t.Errorf("searched seasons = %v, want [1 2]", searches)
+	if !slices.Equal(searches, []int{1, 2, 3, 4}) {
+		t.Errorf("searched episodes = %v, want [1 2 3 4]", searches)
 	}
 	req.Qualities = req.Qualities[1:]
 	if _, err := New().Fulfill(t.Context(), req); status.Code(err) != codes.Unavailable {

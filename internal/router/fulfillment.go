@@ -327,10 +327,10 @@ func (*Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitRes
 			}
 		default:
 			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ACCEPTED
-			if response.ExternalStatus == arr.MovieSearchUnconfirmed {
-				result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "search_unconfirmed", Message: "The movie is in Radarr, but the search could not be confirmed."}
+			if response.ExternalStatus == arr.EntrySearchUnconfirmed {
+				result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "search_unconfirmed", Message: "The entry exists, but the search could not be confirmed."}
 			}
-			if response.ExternalStatus == arr.MovieReused || response.ExternalStatus == arr.MovieSearchUnconfirmed {
+			if response.ExternalStatus == arr.EntryReused || response.ExternalStatus == arr.EntrySearchUnconfirmed {
 				result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ALREADY_PRESENT
 			}
 			result.ExternalId = response.ExternalID

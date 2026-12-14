@@ -248,6 +248,8 @@ func TestExistingTitleHonorsChosenSettings(t *testing.T) {
 					return
 				case "/api/v3/series/lookup":
 					body = `[{"tvdbId":123,"seasons":[{"seasonNumber":1}]}]`
+				case "/api/v3/episode":
+					body = "[]"
 				case "/api/v3/series/91":
 					body = existing
 					if tc.change {
