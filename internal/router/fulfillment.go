@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr"
-	pb "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
-	"google.golang.org/protobuf/types/known/structpb"
 	"maps"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr"
+	pb "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 func offer(in arr.Instance) *pb.FulfillmentVariant {
@@ -81,6 +82,7 @@ func (s *Server) DescribeConnection(ctx context.Context, req *pb.DescribeConnect
 	d.ConnectionTypes = []string{in.Kind}
 	d.Variants = []*pb.FulfillmentVariant{offer(in)}
 	d.RouteFields = routeFields(in.Kind)
+	describeRequestFields(ctx, req, in, d)
 	return d, nil
 }
 
@@ -116,7 +118,7 @@ func positiveID(value any) bool {
 	return err == nil && n > 0
 }
 
-func (*Server) ValidateDestination(_ context.Context, req *pb.ValidateDestinationRequest) (*pb.ValidateDestinationResponse, error) {
+func (*Server) ValidateDestination(ctx context.Context, req *pb.ValidateDestinationRequest) (*pb.ValidateDestinationResponse, error) {
 	in := instanceFromConnection(req.GetConnection())
 	a := req.GetAction()
 	v := &pb.ValidateDestinationResponse{FieldErrors: map[string]string{}}
@@ -126,9 +128,6 @@ func (*Server) ValidateDestination(_ context.Context, req *pb.ValidateDestinatio
 	}
 	if a.GetVariantId() != "" && a.GetVariantId() != offer(in).Id {
 		v.FieldErrors["variant_id"] = "This instance does not provide that version."
-	}
-	if len(a.GetChoices().GetFields()) > 0 {
-		v.FieldErrors["choices"] = "Requester choices are not enabled."
 	}
 	cfg := req.GetConnection().GetConfig().AsMap()
 	overrides := a.GetOverrides().AsMap()
@@ -148,6 +147,7 @@ func (*Server) ValidateDestination(_ context.Context, req *pb.ValidateDestinatio
 	for k := range overrides {
 		v.FieldErrors[k] = "This setting cannot be overridden."
 	}
+	applyChoices(ctx, in, a.GetChoices().AsMap(), settings, v)
 	if !positiveID(settings["quality_profile_id"]) {
 		v.FieldErrors["quality_profile_id"] = "Choose a quality profile."
 	}
@@ -202,7 +202,7 @@ func preset(c *pb.RouterConnection, a *pb.FulfillmentAction, r arr.Request, stan
 	cfg["tags"] = tags
 	maps.Copy(cfg, resolved.Options)
 	st, _ := structpb.NewStruct(cfg)
-	return &pb.RouterConnection{Id: c.Id, Config: st}
+	return &pb.RouterConnection{Id: c.Id, BaseUrl: c.BaseUrl, ApiKey: c.ApiKey, Config: st}
 }
 
 func (s *Server) Plan(ctx context.Context, req *pb.PlanRequest) (*pb.PlanResponse, error) {
@@ -229,6 +229,10 @@ func (s *Server) Plan(ctx context.Context, req *pb.PlanRequest) (*pb.PlanRespons
 		v, err := s.ValidateDestination(ctx, &pb.ValidateDestinationRequest{MediaType: string(r.MediaType), Connection: preset(c, a, r, req.GetSource() == "standard"), Action: a})
 		if err != nil {
 			return nil, err
+		}
+		if len(v.Diagnostics) > 0 {
+			p.Omissions = append(p.Omissions, &pb.FulfillmentOmission{ActionId: a.Id, Reason: v.Diagnostics[0]})
+			continue
 		}
 		if len(v.FieldErrors) > 0 {
 			for _, msg := range v.FieldErrors {
@@ -281,6 +285,20 @@ func (*Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitRes
 			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED
 			result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "invalid", Message: "Review the selected instance and settings."}
 			continue
+		}
+		if op.Job.Settings.GetFields()["validate_choices"].GetBoolValue() {
+			v := &pb.ValidateDestinationResponse{FieldErrors: map[string]string{}}
+			applyChoices(ctx, in, map[string]any{"root_folder": in.RootFolder, "quality_profile_id": itoa(*in.QualityProfileID)}, map[string]any{}, v)
+			if len(v.Diagnostics) > 0 {
+				result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_RETRYABLE
+				result.Diagnostic = v.Diagnostics[0]
+				continue
+			}
+			if len(v.FieldErrors) > 0 {
+				result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED
+				result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "choices", Message: "Review the selected profile and library folder."}
+				continue
+			}
 		}
 		response, err := submit(ctx, r, in)
 		switch {
