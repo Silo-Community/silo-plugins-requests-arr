@@ -218,8 +218,8 @@ func (c *RadarrClient) queueDetails(ctx context.Context, client *httpclient.Clie
 }
 
 const (
-	MovieReused            = "existing"
-	MovieSearchUnconfirmed = "existing_search_unconfirmed"
+	EntryReused            = "existing"
+	EntrySearchUnconfirmed = "existing_search_unconfirmed"
 )
 
 func movieSearchOnAdd(in Instance) bool {
@@ -239,29 +239,33 @@ func (c *RadarrClient) reuseMovie(ctx context.Context, client *httpclient.Client
 			return FulfillmentResult{}, err
 		}
 	}
-	result.ExternalStatus = MovieReused
+	result.ExternalStatus = EntryReused
 	// A failed search is not a failed adoption. Never retry a command
 	// whose response may have been lost.
 	if movieSearchOnAdd(in) && (movie.HasFile == nil || !*movie.HasFile && !c.ensureSearch(ctx, client, movie.ID)) {
-		result.ExternalStatus = MovieSearchUnconfirmed
+		result.ExternalStatus = EntrySearchUnconfirmed
 	}
 	return result, nil
+}
+
+// Keep a shared budget for all three optional calls, leaving the host
+// time to receive the provider ID even if the search never replies.
+func searchContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget := 5 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)-time.Second)
+	}
+	return context.WithTimeout(ctx, budget)
 }
 
 // A queue item covers downloads and imports. Before a release is
 // grabbed, only Radarr's command list can show a search in progress.
 func (c *RadarrClient) ensureSearch(ctx context.Context, client *httpclient.Client, id int) bool {
-	// All three calls share one optional budget. Leave the host time to
-	// receive the existing movie ID even if Radarr never replies.
-	budget := 5 * time.Second
-	if deadline, ok := ctx.Deadline(); ok {
-		budget = min(budget, time.Until(deadline)-time.Second)
-	}
-	if budget <= 0 {
+	ctx, cancel := searchContext(ctx)
+	defer cancel()
+	if ctx.Err() != nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
 	queue, err := c.queueDetails(ctx, client, id)
 	if err != nil || queue == nil {
 		return false
