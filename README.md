@@ -59,7 +59,12 @@ the third. People still request seasons in Silo.
 - With Search on add enabled, the plugin searches only for missing, aired
   episodes outside the download queue and active searches. If it cannot
   confirm that search, Silo records a warning alongside the reused series ID.
-  Status checks and recovery after a lost add response never issue searches.
+  Status checks never issue searches. If a date-matched add loses its reply,
+  the initial submission can still finish monitoring and search because the
+  add itself left every season off and did not ask for a search.
+- Turning on a season in Sonarr also enables all of its episodes. For Recent
+  and Future, the plugin restores previously unmonitored episodes outside the
+  policy. If that update fails, check episode monitoring before retrying.
 - Only the selected seasons and episodes count toward progress and completion.
   If Sonarr later lists a missing, aired episode that it isn't monitoring,
   the plugin flags the target for an admin to retry.

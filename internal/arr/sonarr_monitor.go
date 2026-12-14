@@ -2,7 +2,9 @@ package arr
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"time"
 
@@ -12,7 +14,7 @@ import (
 // Only whole-series requests use the connection's monitor policy. Applying
 // the policy through Sonarr's bulk monitor operation would also turn off
 // unrelated episodes the administrator chose to keep.
-func seriesPolicy(policy string, seasons []seasonResource, episodes []episodeResource, now time.Time) seasonSelection {
+func seriesPolicy(policy, status string, seasons []seasonResource, episodes []episodeResource, now time.Time) seasonSelection {
 	first, last := 0, 0
 	var out seasonSelection
 	for _, s := range seasons {
@@ -41,9 +43,9 @@ func seriesPolicy(policy string, seasons []seasonResource, episodes []episodeRes
 		if policy == "recent" {
 			since = since.AddDate(0, 0, -90)
 		}
-		// A pre-premiere series may have a season but no episode list.
-		if len(episodes) == 0 && policy != "pilot" {
-			out.whole = []int{last}
+		out.future = make(map[int][]episodeResource)
+		if policy == "future" && (status == "continuing" || status == "upcoming") {
+			out.future[last] = nil
 		}
 		out.partial = map[int]bool{}
 		for _, e := range episodes {
@@ -56,6 +58,14 @@ func seriesPolicy(policy string, seasons []seasonResource, episodes []episodeRes
 			}
 			if keep {
 				out.partial[e.ID] = true
+				if policy != "pilot" {
+					out.future[e.SeasonNumber] = nil
+				}
+			}
+		}
+		for _, e := range episodes {
+			if _, ok := out.future[e.SeasonNumber]; ok && !e.Monitored && !out.partial[e.ID] {
+				out.future[e.SeasonNumber] = append(out.future[e.SeasonNumber], e)
 			}
 		}
 	}
@@ -74,7 +84,7 @@ func (c *SonarrClient) reuseSeries(ctx context.Context, client *httpclient.Clien
 	if err != nil {
 		return FulfillmentResult{}, err
 	}
-	selection, episodes, err := seriesScope(ctx, client, existing.ID, seasons, req, policy)
+	selection, episodes, err := seriesScope(ctx, client, existing.ID, seasons, req, policy, existing.Status)
 	if err != nil {
 		if temporarySonarrError(err) && ctx.Err() == nil {
 			return FulfillmentResult{}, ErrStillAdding
@@ -94,12 +104,12 @@ func (c *SonarrClient) reuseSeries(ctx context.Context, client *httpclient.Clien
 
 // seriesScope returns exactly the episodes a fresh submission should monitor
 // and a later read-only recovery must verify. Specials are opt-in.
-func seriesScope(ctx context.Context, client *httpclient.Client, id int, seasons []seasonResource, req Request, policy string) (seasonSelection, []episodeResource, error) {
+func seriesScope(ctx context.Context, client *httpclient.Client, id int, seasons []seasonResource, req Request, policy, status string) (seasonSelection, []episodeResource, error) {
 	selection := seasonSelection{whole: req.Seasons}
 	var rows []episodeResource
 	dated := datedSeasons(req)
 	if len(req.Seasons) == 0 {
-		selection = seriesPolicy(policy, seasons, nil, time.Now().UTC())
+		selection = seriesPolicy(policy, status, seasons, nil, time.Now().UTC())
 	}
 	for _, season := range seasons {
 		n := season.SeasonNumber
@@ -119,10 +129,57 @@ func seriesScope(ctx context.Context, client *httpclient.Client, id int, seasons
 		selection = matchSeasons(rows, req)
 	}
 	if len(req.Seasons) == 0 {
-		selection = seriesPolicy(policy, seasons, rows, time.Now().UTC())
+		selection = seriesPolicy(policy, status, seasons, rows, time.Now().UTC())
 	}
 	selected := slices.DeleteFunc(rows, func(e episodeResource) bool {
 		return !selection.partial[e.ID] && !slices.Contains(selection.whole, e.SeasonNumber)
 	})
 	return selection, selected, nil
+}
+
+// ErrMonitoringRestore means Sonarr may have turned on episodes outside the
+// requested scope. Do not start a search or automatically accept the series.
+var ErrMonitoringRestore = errors.New("sonarr: check episode monitoring before retrying")
+
+// PUT /series enables every episode of each season whose flag turns on.
+// Restore only previously unmonitored episodes outside the requested policy.
+// A missing reply requires checking which seasons actually changed first.
+func updateSeriesFlags(ctx context.Context, client *httpclient.Client, path string, raw map[string]any, restore []episodeResource) error {
+	if len(restore) == 0 {
+		return client.DoJSON(ctx, http.MethodPut, path, raw, nil)
+	}
+	writeCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		writeCtx, cancel = context.WithDeadline(ctx, deadline.Add(-5*time.Second))
+		defer cancel()
+		if writeCtx.Err() != nil {
+			return ErrStillAdding
+		}
+	}
+	err := client.DoJSON(writeCtx, http.MethodPut, path, raw, nil)
+	if err != nil {
+		var observed seriesStatusResource
+		if e := client.GetJSON(ctx, path, &observed); e != nil {
+			return ErrMonitoringRestore
+		}
+		var enabled []int
+		for _, s := range observed.Seasons {
+			if s.Monitored {
+				enabled = append(enabled, s.SeasonNumber)
+			}
+		}
+		restore = slices.DeleteFunc(restore, func(e episodeResource) bool { return !slices.Contains(enabled, e.SeasonNumber) })
+	}
+	if len(restore) > 0 {
+		var ids []int
+		for _, e := range restore {
+			ids = append(ids, e.ID)
+		}
+		body := map[string]any{"episodeIds": ids, "monitored": false}
+		if e := client.DoJSON(ctx, http.MethodPut, "/api/v3/episode/monitor", body, nil); e != nil {
+			return ErrMonitoringRestore
+		}
+	}
+	return err
 }

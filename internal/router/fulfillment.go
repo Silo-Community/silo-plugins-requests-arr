@@ -315,6 +315,9 @@ func (*Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitRes
 		case errors.Is(err, arr.ErrChoiceConflict):
 			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED
 			result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "choices", Message: "The existing title uses a different quality profile or library folder."}
+		case errors.Is(err, arr.ErrMonitoringRestore):
+			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED
+			result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "monitoring", Message: "Check episode monitoring in Sonarr before retrying."}
 		case errors.Is(err, arr.ErrStillAdding):
 			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_RETRYABLE
 			result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "adding", Message: "Sonarr is still adding the series.", Retryable: true, RetryAfterSeconds: 30}

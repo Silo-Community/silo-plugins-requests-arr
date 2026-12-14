@@ -39,8 +39,9 @@ type fakeEpisode struct {
 // adds, series updates and episode monitoring the way Sonarr does, and records
 // what the plugin sent.
 type fakeSonarr struct {
-	t  *testing.T
-	mu sync.Mutex
+	status string
+	t      *testing.T
+	mu     sync.Mutex
 
 	tvdbID          int
 	seriesID        int // 0 until the series exists
@@ -118,7 +119,7 @@ func (f *fakeSonarr) seriesJSON() map[string]any {
 		})
 	}
 	series := map[string]any{
-		"id": f.seriesID, "tvdbId": f.tvdbID, "title": "Game of Thrones", "monitored": f.monitored,
+		"id": f.seriesID, "tvdbId": f.tvdbID, "title": "Game of Thrones", "monitored": f.monitored, "status": f.status,
 		"seasons": seasons,
 		// Fields the plugin does not model must survive a read-modify-write.
 		"path": "/tv/Game of Thrones", "qualityProfileId": 7, "monitorNewItems": f.monitorNewItems,
@@ -483,6 +484,7 @@ func TestReuseUpcomingSeries(t *testing.T) {
 	f := newFakeSonarr(t, true, fakeSeason{Number: 1})
 	f.monitored = false
 	f.monitorNewItems = "none"
+	f.status = "upcoming"
 	f.submit(t, nil, map[string]any{"monitor": "future"})
 	if !f.monitored || len(f.puts) != 1 || f.puts[0]["monitorNewItems"] != "all" || !f.seasons[0].Monitored || len(f.commands) > 0 {
 		t.Fatalf("upcoming series: %+v commands %v", f.puts, f.commands)
@@ -1085,6 +1087,115 @@ func TestSeriesConcurrentSeasonAdd(t *testing.T) {
 				!maps.Equal(f.seasonMonitored(), map[int]bool{1: true, 2: true, 3: false}) ||
 				len(f.commands) != 1 || !slices.Equal(episodeIDs(f.commands[0]), []int{103, 104}) {
 				t.Fatalf("recovered %+v %v, commands %v, seasons %v", result, err, f.commands, f.seasonMonitored())
+			}
+		})
+	}
+}
+
+func TestSeriesLostDatedAddFinishesSetup(t *testing.T) {
+	f := splitCour(t, false)
+	f.refreshPolls = 1
+	server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v3/series" {
+			f.ServeHTTP(httptest.NewRecorder(), r)
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	result, err := f.submitWith(server, tmdbSeasonOne, nil)
+	if err != nil || result.ExternalID != "24" || f.posted["addOptions"].(map[string]any)["searchForMissingEpisodes"] != false ||
+		!maps.Equal(f.seasonMonitored(), map[int]bool{0: false, 1: true, 2: true, 3: false}) ||
+		len(f.commands) != 1 || f.commands[0]["name"] != "EpisodeSearch" || len(episodeIDs(f.commands[0])) != 24 {
+		t.Fatalf("recovered %+v %v, commands %v, seasons %v", result, err, f.commands, f.seasonMonitored())
+	}
+}
+
+func TestReuseSeriesPolicyRestoresSeasonFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name, policy, status string
+		want                 []int
+		flags                map[int]bool
+	}{
+		{"future continuing", "future", "continuing", []int{103, 104}, map[int]bool{0: false, 1: true, 2: true}},
+		{"future upcoming", "future", "upcoming", []int{103, 104}, map[int]bool{0: false, 1: true, 2: true}},
+		{"future ended", "future", "ended", []int{103, 104}, map[int]bool{0: false, 1: true, 2: false}},
+		{"recent ended", "recent", "ended", []int{103, 104, 106}, map[int]bool{0: false, 1: true, 2: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeSonarr(t, true, fakeSeason{Number: 0, Episodes: 1}, fakeSeason{Number: 1, Episodes: 3, Files: 1}, fakeSeason{Number: 2, Episodes: 2})
+			f.status = tc.status
+			f.episodes[2].Monitored = true
+			for i, days := range []int{1, -120, -130, 8, -180, -1} {
+				f.episodes[i].AirDate = time.Now().UTC().AddDate(0, 0, days).Format(time.DateOnly)
+			}
+			f.submit(t, nil, map[string]any{"monitor": tc.policy})
+			var got []int
+			for _, ep := range f.episodes {
+				if ep.Monitored {
+					got = append(got, ep.ID)
+				}
+			}
+			if !maps.Equal(f.seasonMonitored(), tc.flags) || !slices.Equal(got, tc.want) {
+				t.Fatalf("season flags %v, monitored episodes %v", f.seasonMonitored(), got)
+			}
+			if tc.policy == "future" && len(f.commands) > 0 || tc.policy == "recent" && (len(f.commands) != 1 || !slices.Equal(episodeIDs(f.commands[0]), []int{106})) {
+				t.Fatalf("searches %v", f.commands)
+			}
+		})
+	}
+}
+
+func TestRecoverFutureWaitsForSeasonFlag(t *testing.T) {
+	f := newFakeSonarr(t, true, fakeSeason{Number: 1, Episodes: 2, FirstAired: "2000-01-01"})
+	f.status = "continuing"
+	server := httptest.NewServer(sonarrV4(f.ServeHTTP))
+	defer server.Close()
+	profile := 7
+	in := Instance{QualityProfileID: &profile, BaseURL: server.URL, APIKeyRef: "sonarr-key", Options: map[string]any{"monitor": "future"}}
+	if id, err := RecoverOrder(t.Context(), Request{MediaType: MediaTypeSeries, TVDBID: &f.tvdbID}, in); err != nil || id != "" {
+		t.Fatalf("unmonitored last season accepted: %q, %v", id, err)
+	}
+}
+
+func TestReuseInterruptedSeasonUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		applied, failRestore bool
+	}{
+		{"reply lost after update", true, false},
+		{"update not applied", false, false},
+		{"restore failed", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeSonarr(t, true, fakeSeason{Number: 1, Episodes: 3, FirstAired: "2000-01-01"})
+			f.episodes[1].Monitored = true
+			f.episodes[2].AirDate = time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly)
+			server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut && r.URL.Path == "/api/v3/series/24" && !tc.failRestore {
+					if tc.applied {
+						f.ServeHTTP(httptest.NewRecorder(), r)
+					}
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				if r.URL.Path == "/api/v3/episode/monitor" && tc.failRestore {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			_, err := f.submitWith(server, Request{}, map[string]any{"monitor": "recent"})
+			if err == nil || len(f.commands) > 0 || !f.episodes[1].Monitored {
+				t.Fatalf("err %v, unexpected edits or search: %v, %v", err, f.episodes, f.commands)
+			}
+			if tc.failRestore && !errors.Is(err, ErrMonitoringRestore) {
+				t.Fatalf("restore failure: %v", err)
+			}
+			if !tc.failRestore && (f.episodes[0].Monitored || (!tc.applied && len(f.monitorCalls) > 0)) {
+				t.Fatalf("wrong compensation: %v %v", f.episodes, f.monitorCalls)
 			}
 		})
 	}

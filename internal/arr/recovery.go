@@ -57,12 +57,17 @@ func seriesMonitoringConfirmed(ctx context.Context, client *httpclient.Client, s
 	if len(r.Seasons) == 0 && monitorsNewSeasons(policy) && s.MonitorNewItems == "none" {
 		return false, nil
 	}
-	selection, episodes, err := seriesScope(ctx, client, s.ID, s.Seasons, r, policy)
+	selection, episodes, err := seriesScope(ctx, client, s.ID, s.Seasons, r, policy, s.Status)
 	if err != nil {
 		return false, err
 	}
 	for _, e := range episodes {
 		if !e.Monitored && !e.HasFile {
+			return false, nil
+		}
+	}
+	for n := range selection.future {
+		if !slices.ContainsFunc(s.Seasons, func(v seasonResource) bool { return v.SeasonNumber == n && v.Monitored }) {
 			return false, nil
 		}
 	}

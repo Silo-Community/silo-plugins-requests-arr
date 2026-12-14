@@ -62,6 +62,9 @@ func firstAired(d SeasonDetail) (time.Time, bool) {
 type seasonSelection struct {
 	whole   []int
 	partial map[int]bool
+	// A policy can monitor future additions to a season without selecting
+	// every episode. Values are the episodes to restore if its flag turns on.
+	future map[int][]episodeResource
 }
 
 // Combine all requested seasons before deciding whether any Sonarr season

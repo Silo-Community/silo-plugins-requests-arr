@@ -44,6 +44,7 @@ type SonarrClient struct {
 }
 
 type seriesResource struct {
+	Status           string           `json:"status,omitempty"`
 	ID               int              `json:"id,omitempty"`
 	Title            string           `json:"title,omitempty"`
 	TVDBID           int              `json:"tvdbId,omitempty"`
@@ -238,6 +239,12 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 			if duplicateSeries(postErr) {
 				return c.reuseSeries(ctx, client, existing, req, integration)
 			}
+			// A dated add never requested monitoring or a search. Even if
+			// the POST reply was lost, its matched episodes still need both.
+			status, rejected := errors.AsType[*httpclient.StatusError](postErr)
+			if byAirDate && (!rejected || status.StatusCode >= 500) {
+				return c.reuseSeries(ctx, client, existing, req, integration)
+			}
 			if !integration.matchesChoices(existing.QualityProfileID, existing.RootFolderPath) {
 				return FulfillmentResult{}, ErrChoiceConflict
 			}
@@ -385,7 +392,12 @@ func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client
 	}
 	known := len(selection.partial) > 0
 	var toSearch []int
+	var restore []episodeResource
 	for _, season := range current.Seasons {
+		if off, ok := selection.future[season.SeasonNumber]; ok && !season.Monitored {
+			changed = true
+			restore = append(restore, off...)
+		}
 		if !slices.Contains(requested, season.SeasonNumber) {
 			continue
 		}
@@ -427,12 +439,14 @@ func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client
 			if !ok {
 				continue
 			}
-			if n, ok := season["seasonNumber"].(float64); ok && slices.Contains(requested, int(n)) {
-				season["monitored"] = true
+			if n, ok := season["seasonNumber"].(float64); ok {
+				_, future := selection.future[int(n)]
+				if future || slices.Contains(requested, int(n)) {
+					season["monitored"] = true
+				}
 			}
 		}
-		// Sonarr monitors every episode of a season whose flag turns on.
-		if err := client.DoJSON(ctx, http.MethodPut, path, raw, nil); err != nil {
+		if err := updateSeriesFlags(ctx, client, path, raw, restore); err != nil {
 			return err
 		}
 		episodes = nil // The series PUT changed episode flags.
