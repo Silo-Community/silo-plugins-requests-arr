@@ -237,10 +237,12 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 		// series' Sonarr ID by listing series filtered by TVDB ID; without the
 		// ID the reconcile loop cannot advance the request.
 		if existing, found, lookupErr := c.findSeriesByTVDBID(ctx, client, *req.TVDBID); lookupErr == nil && found {
-			if byAirDate {
-				return c.adoptSeries(ctx, client, existing, req, integration)
+			if !byAirDate {
+				// Add already requested these seasons. Only verify the existing
+				// settings here, without scheduling a second search.
+				req.Seasons = nil
 			}
-			return resultFromSeries(existing), nil
+			return c.adoptSeries(ctx, client, existing, req, integration)
 		}
 		if byAirDate {
 			// There is no add-time search to make progress without the ID.
@@ -290,6 +292,9 @@ func noRequestedSeasonError(requested []int) error {
 // Sonarr has finished adding the series (see waitUntilAdded), which it may
 // still be doing: just added, or added by an attempt whose answer was lost.
 func (c *SonarrClient) adoptSeries(ctx context.Context, client *httpclient.Client, existing seriesResource, req Request, integration Instance) (FulfillmentResult, error) {
+	if !integration.matchesChoices(existing.QualityProfileID, existing.RootFolderPath) {
+		return FulfillmentResult{}, ErrChoiceConflict
+	}
 	if len(req.Seasons) == 0 {
 		return resultFromSeries(existing), nil
 	}
@@ -309,7 +314,7 @@ func (c *SonarrClient) adoptSeries(ctx context.Context, client *httpclient.Clien
 		}
 		selection = matchSeasons(episodes, req)
 	}
-	if err := c.addSeasons(ctx, client, existing.ID, selection, episodes, searchOnAdd(integration)); err != nil {
+	if err := c.addSeasons(ctx, client, existing.ID, selection, episodes, integration); err != nil {
 		return FulfillmentResult{}, err
 	}
 	return resultFromSeries(existing), nil
@@ -317,21 +322,22 @@ func (c *SonarrClient) adoptSeries(ctx context.Context, client *httpclient.Clien
 
 // Enable whole seasons through the series flags. A change to a season flag
 // affects every episode, so leave the flag alone for partial matches.
-func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client, seriesID int, selection seasonSelection, episodes []episodeResource, search bool) error {
+func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client, seriesID int, selection seasonSelection, episodes []episodeResource, integration Instance) error {
 	requested := selection.whole
 	path := "/api/v3/series/" + strconv.Itoa(seriesID)
 	var raw map[string]any
 	if err := client.GetJSON(ctx, path, &raw); err != nil {
 		return err
 	}
-	var current struct {
-		Monitored bool             `json:"monitored"`
-		Seasons   []seasonResource `json:"seasons"`
-	}
+	var current seriesResource
 	if err := remarshal(raw, &current); err != nil {
 		return fmt.Errorf("sonarr: read series %d: %w", seriesID, err)
 	}
 
+	// The series may have changed while Sonarr was adding its episodes.
+	if !integration.matchesChoices(current.QualityProfileID, current.RootFolderPath) {
+		return ErrChoiceConflict
+	}
 	changed := !current.Monitored
 	known := len(selection.partial) > 0
 	var toSearch []int
@@ -395,7 +401,7 @@ func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client
 		return err
 	}
 
-	if !search {
+	if !searchOnAdd(integration) {
 		return nil
 	}
 	for _, seasonNumber := range toSearch {

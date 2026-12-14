@@ -198,3 +198,109 @@ func TestRequestProfilesRespectAllowedQualities(t *testing.T) {
 		}
 	}
 }
+
+func TestExistingTitleHonorsChosenSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, media, profile, folder string
+		conflict, change, reject     bool
+	}{
+		{name: "movie profile", media: "movie", profile: "7", reject: true},
+		{name: "movie folder conflict", media: "movie", profile: "2", folder: "/other", conflict: true, reject: true},
+		{name: "automatic movie", media: "movie"},
+		{name: "series profile", media: "series", profile: "7", reject: true},
+		{name: "series folder conflict", media: "series", profile: "2", folder: "/other", conflict: true, reject: true},
+		{name: "series changed before monitoring", media: "series", profile: "2", change: true, reject: true},
+		{name: "movie matches selected profile only", media: "movie", profile: "2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kind, id := "radarr", "tmdb"
+			var seasons []int32
+			if tc.media == "series" {
+				kind, id, seasons = "sonarr", "tvdb", []int32{1}
+			}
+			var adds, edits atomic.Int32
+			path := "/api/v3/" + tc.media
+			existing := fmt.Sprintf(`{"id":91,"%sId":123,"qualityProfileId":2,"rootFolderPath":"/films","monitored":true,"seasons":[{"seasonNumber":1,"monitored":false}]}`, id)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					if tc.conflict && r.URL.Path == path && r.Method == http.MethodPost {
+						adds.Add(1)
+						w.WriteHeader(http.StatusConflict)
+						return
+					}
+					edits.Add(1)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				var body string
+				switch r.URL.Path {
+				case "/api/v3/rootfolder":
+					body = `[{"path":"/films"},{"path":"/other"}]`
+				case "/api/v3/qualityprofile":
+					body = `[{"id":2,"name":"Balanced"},{"id":7,"name":"High"}]`
+				case path:
+					body = "[" + existing + "]"
+					if tc.conflict && adds.Load() == 0 {
+						body = "[]"
+					}
+				case "/api/v5/settings/metadata":
+					http.NotFound(w, r)
+					return
+				case "/api/v3/series/lookup":
+					body = `[{"tvdbId":123,"seasons":[{"seasonNumber":1}]}]`
+				case "/api/v3/series/91":
+					body = existing
+					if tc.change {
+						body = strings.Replace(existing, `"qualityProfileId":2`, `"qualityProfileId":7`, 1)
+					}
+				case "/api/v3/queue/details":
+					body = "[]"
+				case "/api/v3/movie/91":
+					body = existing
+				case "/api/v3/movie/lookup/tmdb":
+					body = `{"tmdbId":123}`
+				default:
+					t.Errorf("unexpected probe %s", r.URL.Path)
+				}
+				_, _ = fmt.Fprint(w, body)
+			}))
+			defer srv.Close()
+			c := sibConn("arr", map[string]any{"service_kind": kind, "quality_profile_id": 7, "root_folder": "/other"})
+			c.BaseUrl, c.ApiKey = srv.URL, "key"
+			options := map[string]any{}
+			if tc.profile != "" {
+				options["quality_profile_id"] = tc.profile
+			}
+			if tc.folder != "" {
+				options["root_folder"] = tc.folder
+			}
+			choices, _ := structpb.NewStruct(options)
+			a := &pb.FulfillmentAction{Id: "one", ConnectionId: c.Id, VariantId: "standard", Choices: choices}
+			req := &pb.PlanRequest{Request: &pb.RequestDescriptor{MediaType: tc.media, ExternalIds: map[string]string{id: "123"}, Seasons: seasons}, Connections: []*pb.RouterConnection{c}, Actions: []*pb.FulfillmentAction{a}}
+			s := New()
+			plan, err := s.Plan(t.Context(), req)
+			if err != nil || len(plan.GetJobs()) != 1 {
+				t.Fatalf("plan %v: %v", plan, err)
+			}
+			ops := []*pb.FulfillmentOperation{{TargetId: "t1", OperationKey: "o1", Job: plan.Jobs[0]}}
+			res, err := s.Submit(t.Context(), &pb.SubmitRequest{Request: req.Request, Connections: req.Connections, Operations: ops})
+			if err != nil || len(res.GetResults()) != 1 || edits.Load() != 0 || tc.conflict != (adds.Load() == 1) {
+				t.Fatalf("unexpected writes: adds %d, edits %d, result %v: %v", adds.Load(), edits.Load(), res, err)
+			}
+			got := res.Results[0]
+			if tc.reject {
+				if tc.conflict {
+					recovered, err := s.GetStatus(t.Context(), &pb.GetStatusRequest{Request: req.Request, Connections: req.Connections, Operations: ops})
+					if err != nil || len(recovered.GetResults()) != 0 {
+						t.Fatalf("recovered title in another folder: %v, %v", recovered, err)
+					}
+				}
+				if got.Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED || got.GetDiagnostic().GetCode() != "choices" || got.ExternalId != "" {
+					t.Fatalf("adopted mismatched title %v", got)
+				}
+			} else if got.ExternalId != "91" {
+				t.Fatalf("expected adoption %v", got)
+			}
+		})
+	}
+}

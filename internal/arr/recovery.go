@@ -2,10 +2,22 @@ package arr
 
 import (
 	"context"
-	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
+	"errors"
 	"slices"
 	"strconv"
+	"strings"
+
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
 )
+
+var ErrChoiceConflict = errors.New("existing title has different request settings")
+
+func (in Instance) matchesChoices(profile int, folder string) bool {
+	if in.RequireProfile && (in.QualityProfileID == nil || *in.QualityProfileID != profile) {
+		return false
+	}
+	return !in.RequireFolder || (folder != "" && strings.TrimRight(folder, "/\\") == strings.TrimRight(in.RootFolder, "/\\"))
+}
 
 // RecoverOrder looks up a lost submission without updating monitoring or
 // reissuing a search. A matching title alone cannot confirm a season order.
@@ -17,7 +29,7 @@ func RecoverOrder(ctx context.Context, r Request, in Instance) (string, error) {
 	switch r.MediaType {
 	case MediaTypeMovie:
 		m, found, err := NewRadarrClient(nil).findMovieByTMDBID(ctx, client, r.TMDBID)
-		if err != nil || !found || m.QualityProfileID != *in.QualityProfileID || !m.Monitored {
+		if err != nil || !found || m.QualityProfileID != *in.QualityProfileID || !m.Monitored || !in.matchesChoices(m.QualityProfileID, m.RootFolderPath) {
 			return "", err
 		}
 		return strconv.Itoa(m.ID), nil
@@ -26,7 +38,7 @@ func RecoverOrder(ctx context.Context, r Request, in Instance) (string, error) {
 			return "", nil
 		}
 		s, found, err := NewSonarrClient(nil).findSeriesByTVDBID(ctx, client, *r.TVDBID)
-		if err != nil || !found || s.QualityProfileID != *in.QualityProfileID || !s.Monitored {
+		if err != nil || !found || s.QualityProfileID != *in.QualityProfileID || !s.Monitored || !in.matchesChoices(s.QualityProfileID, s.RootFolderPath) {
 			return "", err
 		}
 		selection := seasonSelection{whole: r.Seasons}

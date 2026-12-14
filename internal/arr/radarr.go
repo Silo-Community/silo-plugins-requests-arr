@@ -81,7 +81,7 @@ func (c *RadarrClient) SubmitMovie(ctx context.Context, req Request, integration
 		return FulfillmentResult{}, err
 	}
 	if found {
-		return resultFromMovie(existing), nil
+		return adoptMovie(existing, integration)
 	}
 
 	movie, err := c.lookupMovie(ctx, client, req.TMDBID)
@@ -108,7 +108,7 @@ func (c *RadarrClient) SubmitMovie(ctx context.Context, req Request, integration
 		// or the POST may have succeeded even though its response was lost.
 		// Recover either case without hiding a genuine add failure.
 		if existing, found, lookupErr := c.findMovieByTMDBID(ctx, client, req.TMDBID); lookupErr == nil && found {
-			return resultFromMovie(existing), nil
+			return adoptMovie(existing, integration)
 		}
 		return FulfillmentResult{}, postErr
 	}
@@ -117,7 +117,7 @@ func (c *RadarrClient) SubmitMovie(ctx context.Context, req Request, integration
 		// movie's Radarr ID by listing movies filtered by TMDB ID; without the
 		// ID the reconcile loop cannot advance the request.
 		if existing, found, lookupErr := c.findMovieByTMDBID(ctx, client, req.TMDBID); lookupErr == nil && found {
-			return resultFromMovie(existing), nil
+			return adoptMovie(existing, integration)
 		}
 		return AcceptedWithoutResponse("radarr"), nil
 	}
@@ -211,6 +211,13 @@ func (c *RadarrClient) queueDetails(ctx context.Context, client *httpclient.Clie
 		return nil, err
 	}
 	return queues, nil
+}
+
+func adoptMovie(movie movieResource, in Instance) (FulfillmentResult, error) {
+	if !in.matchesChoices(movie.QualityProfileID, movie.RootFolderPath) {
+		return FulfillmentResult{}, ErrChoiceConflict
+	}
+	return resultFromMovie(movie), nil
 }
 
 func resultFromMovie(movie movieResource) FulfillmentResult {

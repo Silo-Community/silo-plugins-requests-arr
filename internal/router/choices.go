@@ -91,6 +91,9 @@ func applyChoices(ctx context.Context, in arr.Instance, choices map[string]any, 
 		// separate from a profile the user explicitly chose.
 		settings["locked_profile"] = true
 	}
+	if _, chosen := choices["root_folder"]; !chosen {
+		settings["locked_folder"] = true
+	}
 	for _, f := range fields {
 		value, ok := choices[f.Key]
 		if !ok {

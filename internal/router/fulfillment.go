@@ -270,6 +270,10 @@ func operationInstance(cs []*pb.RouterConnection, j *pb.FulfillmentJob, r arr.Re
 		in := instanceFromConnection(&pb.RouterConnection{Id: c.Id, BaseUrl: c.BaseUrl, ApiKey: c.ApiKey, Config: j.Settings})
 		in.Kind = current.Kind
 		in.Is4K = current.Is4K
+		if j.Settings.GetFields()["validate_choices"].GetBoolValue() {
+			in.RequireProfile = !j.Settings.GetFields()["locked_profile"].GetBoolValue()
+			in.RequireFolder = !j.Settings.GetFields()["locked_folder"].GetBoolValue()
+		}
 		return in, in.QualityProfileID != nil && *in.QualityProfileID > 0 && in.RootFolder != ""
 	}
 	return arr.Instance{}, false
@@ -303,6 +307,9 @@ func (*Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitRes
 		}
 		response, err := submit(ctx, r, in)
 		switch {
+		case errors.Is(err, arr.ErrChoiceConflict):
+			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED
+			result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "choices", Message: "The existing title uses a different quality profile or library folder."}
 		case errors.Is(err, arr.ErrStillAdding):
 			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_RETRYABLE
 			result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "adding", Message: "Sonarr is still adding the series.", Retryable: true, RetryAfterSeconds: 30}
