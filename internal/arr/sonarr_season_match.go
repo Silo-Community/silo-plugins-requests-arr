@@ -62,6 +62,9 @@ func firstAired(d SeasonDetail) (time.Time, bool) {
 type seasonSelection struct {
 	whole   []int
 	partial map[int]bool
+	// A policy can monitor future additions to a season without selecting
+	// every episode. Values are the episodes to restore if its flag turns on.
+	future map[int][]episodeResource
 }
 
 // Combine all requested seasons before deciding whether any Sonarr season
@@ -161,6 +164,26 @@ func regularEpisodes(ctx context.Context, client *httpclient.Client, seriesID in
 		out = append(out, episodes...)
 	}
 	return out, nil
+}
+
+// Sonarr may still be committing the series when the POST times out.
+// Retry only the TVDB lookup, leaving time to return the submission result.
+func (c *SonarrClient) waitForSeriesID(ctx context.Context, client *httpclient.Client, tvdbID int) (seriesResource, bool) {
+	readCtx, cancel := seriesReadContext(ctx)
+	defer cancel()
+	waitCtx, stop := context.WithTimeout(readCtx, 3500*time.Millisecond)
+	defer stop()
+	for {
+		series, found, err := c.findSeriesByTVDBID(waitCtx, client, tvdbID)
+		if found || err != nil && !temporarySonarrError(err) {
+			return series, found
+		}
+		select {
+		case <-waitCtx.Done():
+			return seriesResource{}, false
+		case <-time.After(cmp.Or(c.addPoll, defaultAddPoll)):
+		}
+	}
 }
 
 // waitUntilAdded waits for Sonarr to finish adding a new series and returns

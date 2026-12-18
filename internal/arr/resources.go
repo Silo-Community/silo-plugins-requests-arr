@@ -17,8 +17,48 @@ type RootFolderResource struct {
 }
 
 type QualityProfileResource struct {
-	ID   int    `json:"id"`
-	Name string `json:"name"`
+	ID    int           `json:"id"`
+	Name  string        `json:"name"`
+	Items []qualityItem `json:"items"`
+}
+
+type qualityItem struct {
+	Allowed bool          `json:"allowed"`
+	Items   []qualityItem `json:"items"`
+	Quality struct {
+		Resolution int `json:"resolution"`
+	} `json:"quality"`
+}
+
+// A profile supports every resolution tier advertised by enabled qualities.
+// Ignore unclassified entries (e.g. DVD has resolution zero in Radarr).
+// Keep old profiles selectable if no enabled quality has a known height.
+func (p QualityProfileResource) supports(uhd bool) bool {
+	known := false
+	var allows func([]qualityItem) bool
+	allows = func(items []qualityItem) bool {
+		for _, item := range items {
+			if !item.Allowed {
+				continue
+			}
+			if len(item.Items) > 0 {
+				if allows(item.Items) {
+					return true
+				}
+				continue
+			}
+			height := item.Quality.Resolution
+			if height <= 0 {
+				continue
+			}
+			if (height >= 2160) == uhd {
+				return true
+			}
+			known = true
+		}
+		return false
+	}
+	return allows(p.Items) || !known
 }
 
 type TagResource struct {
@@ -98,13 +138,18 @@ func ListRootFolders(ctx context.Context, client *httpclient.Client) ([]Integrat
 	return out, nil
 }
 
-func ListQualityProfiles(ctx context.Context, client *httpclient.Client) ([]IntegrationQualityProfile, error) {
+// ListQualityProfiles accepts an optional requested tier. Administrative
+// configuration and locked profiles use the entire catalog.
+func ListQualityProfiles(ctx context.Context, client *httpclient.Client, uhd *bool) ([]IntegrationQualityProfile, error) {
 	var resources []QualityProfileResource
 	if err := client.GetJSON(ctx, "/api/v3/qualityprofile", &resources); err != nil {
 		return nil, err
 	}
 	out := make([]IntegrationQualityProfile, 0, len(resources))
 	for _, resource := range resources {
+		if uhd != nil && !resource.supports(*uhd) {
+			continue
+		}
 		out = append(out, IntegrationQualityProfile{
 			ID:   resource.ID,
 			Name: resource.Name,

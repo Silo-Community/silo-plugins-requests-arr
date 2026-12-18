@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
 )
@@ -26,6 +29,11 @@ type movieResource struct {
 	MinimumAvailability string          `json:"minimumAvailability,omitempty"`
 	Tags                []int           `json:"tags,omitempty"`
 	AddOptions          addMovieOptions `json:"addOptions,omitempty"`
+}
+
+type managedMovie struct {
+	movieResource
+	HasFile *bool `json:"hasFile"`
 }
 
 type addMovieOptions struct {
@@ -51,7 +59,7 @@ func (c *RadarrClient) ListMovieIntegrationOptions(ctx context.Context, integrat
 	if err != nil {
 		return nil, err
 	}
-	qualityProfiles, err := ListQualityProfiles(ctx, client)
+	qualityProfiles, err := ListQualityProfiles(ctx, client, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +89,7 @@ func (c *RadarrClient) SubmitMovie(ctx context.Context, req Request, integration
 		return FulfillmentResult{}, err
 	}
 	if found {
-		return resultFromMovie(existing), nil
+		return c.reuseMovie(ctx, client, existing, integration)
 	}
 
 	movie, err := c.lookupMovie(ctx, client, req.TMDBID)
@@ -94,12 +102,8 @@ func (c *RadarrClient) SubmitMovie(ctx context.Context, req Request, integration
 	movie.MinimumAvailability = StringOption(integration.Options, "minimum_availability", "released")
 	movie.Tags = integration.Tags
 	movie.AddOptions = addMovieOptions{
-		SearchForMovie: BoolOption(
-			integration.Options,
-			"search_for_movie",
-			BoolOption(integration.Options, "search_on_add", true),
-		),
-		Monitor: StringOption(integration.Options, "monitor", "movieOnly"),
+		SearchForMovie: movieSearchOnAdd(integration),
+		Monitor:        StringOption(integration.Options, "monitor", "movieOnly"),
 	}
 
 	var created movieResource
@@ -108,7 +112,7 @@ func (c *RadarrClient) SubmitMovie(ctx context.Context, req Request, integration
 		// or the POST may have succeeded even though its response was lost.
 		// Recover either case without hiding a genuine add failure.
 		if existing, found, lookupErr := c.findMovieByTMDBID(ctx, client, req.TMDBID); lookupErr == nil && found {
-			return resultFromMovie(existing), nil
+			return adoptMovie(existing.movieResource, integration)
 		}
 		return FulfillmentResult{}, postErr
 	}
@@ -117,26 +121,26 @@ func (c *RadarrClient) SubmitMovie(ctx context.Context, req Request, integration
 		// movie's Radarr ID by listing movies filtered by TMDB ID; without the
 		// ID the reconcile loop cannot advance the request.
 		if existing, found, lookupErr := c.findMovieByTMDBID(ctx, client, req.TMDBID); lookupErr == nil && found {
-			return resultFromMovie(existing), nil
+			return adoptMovie(existing.movieResource, integration)
 		}
 		return AcceptedWithoutResponse("radarr"), nil
 	}
 	return resultFromMovie(created), nil
 }
 
-func (c *RadarrClient) findMovieByTMDBID(ctx context.Context, client *httpclient.Client, tmdbID int) (movieResource, bool, error) {
+func (c *RadarrClient) findMovieByTMDBID(ctx context.Context, client *httpclient.Client, tmdbID int) (managedMovie, bool, error) {
 	values := url.Values{}
 	values.Set("tmdbId", strconv.Itoa(tmdbID))
-	var matches []movieResource
+	var matches []managedMovie
 	if err := client.GetJSON(ctx, "/api/v3/movie?"+values.Encode(), &matches); err != nil {
-		return movieResource{}, false, err
+		return managedMovie{}, false, err
 	}
 	for _, m := range matches {
 		if m.ID > 0 && m.TMDBID == tmdbID {
 			return m, true, nil
 		}
 	}
-	return movieResource{}, false, nil
+	return managedMovie{}, false, nil
 }
 
 func (c *RadarrClient) CheckMovieStatus(ctx context.Context, req Request, integration Instance) (FulfillmentStatus, error) {
@@ -211,6 +215,88 @@ func (c *RadarrClient) queueDetails(ctx context.Context, client *httpclient.Clie
 		return nil, err
 	}
 	return queues, nil
+}
+
+const (
+	EntryReused            = "existing"
+	EntrySearchUnconfirmed = "existing_search_unconfirmed"
+)
+
+func movieSearchOnAdd(in Instance) bool {
+	return BoolOption(in.Options, "search_for_movie", BoolOption(in.Options, "search_on_add", true))
+}
+
+// Only a match before the initial add is a fresh request for an existing
+// movie. A lookup after an ambiguous add must stay read-only.
+func (c *RadarrClient) reuseMovie(ctx context.Context, client *httpclient.Client, movie managedMovie, in Instance) (FulfillmentResult, error) {
+	result, err := adoptMovie(movie.movieResource, in)
+	if err != nil {
+		return FulfillmentResult{}, err
+	}
+	if !movie.Monitored && BoolOption(in.Options, "monitored", true) {
+		edit := map[string]any{"movieIds": []int{movie.ID}, "monitored": true}
+		if err := client.DoJSON(ctx, http.MethodPut, "/api/v3/movie/editor", edit, nil); err != nil {
+			return FulfillmentResult{}, err
+		}
+	}
+	result.ExternalStatus = EntryReused
+	// A failed search is not a failed adoption. Never retry a command
+	// whose response may have been lost.
+	if movieSearchOnAdd(in) && (movie.HasFile == nil || !*movie.HasFile && !c.ensureSearch(ctx, client, movie.ID)) {
+		result.ExternalStatus = EntrySearchUnconfirmed
+	}
+	return result, nil
+}
+
+// Keep a shared budget for all three optional calls, leaving the host
+// time to receive the provider ID even if the search never replies.
+func searchContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget := 5 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)-time.Second)
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
+// A queue item covers downloads and imports. Before a release is
+// grabbed, only Radarr's command list can show a search in progress.
+func (c *RadarrClient) ensureSearch(ctx context.Context, client *httpclient.Client, id int) bool {
+	ctx, cancel := searchContext(ctx)
+	defer cancel()
+	if ctx.Err() != nil {
+		return false
+	}
+	queue, err := c.queueDetails(ctx, client, id)
+	if err != nil || queue == nil {
+		return false
+	}
+	if len(queue) > 0 {
+		return true
+	}
+	var commands []struct {
+		Name   string `json:"name"`
+		Status string `json:"status"`
+		Body   struct {
+			MovieIDs []int `json:"movieIds"`
+		} `json:"body"`
+	}
+	if err := client.GetJSON(ctx, "/api/v3/command", &commands); err != nil || commands == nil {
+		return false
+	}
+	for _, cmd := range commands {
+		if strings.EqualFold(cmd.Name, "MoviesSearch") && (strings.EqualFold(cmd.Status, "queued") || strings.EqualFold(cmd.Status, "started")) && slices.Contains(cmd.Body.MovieIDs, id) {
+			return true
+		}
+	}
+	command := map[string]any{"name": "MoviesSearch", "movieIds": []int{id}}
+	return client.PostJSON(ctx, "/api/v3/command", command, nil) == nil
+}
+
+func adoptMovie(movie movieResource, in Instance) (FulfillmentResult, error) {
+	if !in.matchesChoices(movie.QualityProfileID, movie.RootFolderPath) {
+		return FulfillmentResult{}, ErrChoiceConflict
+	}
+	return resultFromMovie(movie), nil
 }
 
 func resultFromMovie(movie movieResource) FulfillmentResult {

@@ -10,6 +10,19 @@ The plugin is stateless: it stores nothing. All credentials and per-connection
 configuration (service endpoint, API key, root folder, quality profile, tags,
 default/4K/anime flags, etc.) are supplied by the Silo host on every call.
 
+## Existing Radarr movies
+
+For an approved movie request, the plugin first looks up the TMDB ID in the
+selected Radarr instance. If the movie already exists, the plugin reuses its
+Radarr ID. It keeps the existing profile, folder and tags. A conflict with
+an explicitly chosen profile or folder stops the request before any edit.
+
+The plugin enables monitoring when required. With Search on add enabled,
+it asks Radarr to search if the movie has no file, no queue entry and no
+active movie search. If the plugin cannot check or confirm a search, it
+still returns the existing movie ID with a warning. Checking status or
+recovering a lost add response never changes monitoring or starts a search.
+
 ## Season requests
 
 The plugin declares `supports_seasons`, so Silo can send it a series request
@@ -25,7 +38,7 @@ if that episode starts a Sonarr season. Without a match or both pieces of
 information, it uses the season number. Specials always use season 0.
 
 Starting at the premiere, the plugin counts the requested number of
-regular episodes in air date order. It uses a season search when the
+regular episodes in air date order. It sets season flags when the
 request covers a full Sonarr season. For part of a season, it monitors
 only the matched episodes and searches for those still missing. For
 example, if a 60-episode request spans three Sonarr seasons of 24 episodes,
@@ -38,8 +51,20 @@ the third. People still request seasons in Silo.
 - If Sonarr is still adding the series and no target succeeded, Silo can
   retry the submission. When another quality already succeeded, an admin
   may need to retry the failed quality.
-- Existing series keep their other monitoring settings. The plugin skips
-  searches for complete seasons and honors the connection's search setting.
+- On an existing series the plugin restores monitoring for the requested
+  seasons and episodes without turning off other monitoring. A whole-series
+  request follows the connection's Monitor policy. Recent includes the
+  previous 90 days and future episodes. Specials require an explicit request.
+  A conflicting profile or folder choice stops the request before any edit.
+- With Search on add enabled, the plugin searches only for missing, aired
+  episodes outside the download queue and active searches. If it cannot
+  confirm that search, Silo records a warning alongside the reused series ID.
+  Status checks never issue searches. If a date-matched add loses its reply,
+  the initial submission can still finish monitoring and search because the
+  add itself left every season off and did not ask for a search.
+- Turning on a season in Sonarr also enables all of its episodes. For Recent
+  and Future, the plugin restores previously unmonitored episodes outside the
+  policy. If that update fails, check episode monitoring before retrying.
 - Only the selected seasons and episodes count toward progress and completion.
   If Sonarr later lists a missing, aired episode that it isn't monitoring,
   the plugin flags the target for an admin to retry.

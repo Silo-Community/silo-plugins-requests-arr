@@ -21,6 +21,7 @@ import (
 // backend. It holds no state and stores no credentials; every call carries its
 // own connections.
 type Server struct {
+	pluginv1.UnimplementedRequestFulfillmentServer
 	pluginv1.UnimplementedRequestRouterServer
 }
 

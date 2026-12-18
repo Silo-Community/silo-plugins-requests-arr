@@ -105,6 +105,9 @@ func TestManifestDeclaresSeasonSupport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadWithChecksum: %v", err)
 	}
+	if m.GetCapabilities()[0].GetRequestRouter().GetFulfillment().GetRevision() != 1 {
+		t.Fatal("missing fulfillment protocol")
+	}
 	if !m.GetCapabilities()[0].GetRequestRouter().GetSupportsSeasons() {
 		t.Fatalf("request_router.supports_seasons = false, want true")
 	}

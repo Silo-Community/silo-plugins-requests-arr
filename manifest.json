@@ -45,6 +45,7 @@
       "display_name": "Sonarr / Radarr",
       "description": "Fulfills movie/series requests against multi-instance Sonarr/Radarr.",
       "request_router": {
+        "fulfillment": {"revision": 1},
         "supports_seasons": true,
         "reports_download_progress": true
       },

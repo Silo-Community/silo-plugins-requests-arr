@@ -59,6 +59,10 @@ type SeasonDetail struct {
 
 // Instance is one resolved arr connection: generic host fields plus the parsed plugin_config.
 type Instance struct {
+	// Require only settings explicitly selected by a requester or approver
+	// when adopting an existing title. Automatic requests keep its settings.
+	RequireProfile, RequireFolder bool
+
 	ID                    string
 	Kind                  string // "radarr" | "sonarr" (from config service_kind)
 	Enabled               bool
