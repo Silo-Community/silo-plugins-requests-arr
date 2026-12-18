@@ -5,6 +5,15 @@ covers project-wide coordination, focused changes, evidence, AI disclosure, and
 pull request expectations. Those requirements apply here; this guide adds the
 plugin-specific workflow.
 
+## Before you start
+
+We accept pull requests from maintainers and eligible contributors. Contributors
+need a previous pull request merged in a Silo repository or a maintainer’s
+invitation.
+
+Bug fixes do not require a new issue. Describe the problem and how you verified
+the fix in the pull request. Link an existing issue if one covers the bug.
+
 ## Release
 
 Maintainers cut releases. Pushing a `v<semver>` tag runs
