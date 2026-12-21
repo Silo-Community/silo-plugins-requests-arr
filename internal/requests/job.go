@@ -52,7 +52,8 @@ type job struct {
 	due     time.Time // the next look; zero for none
 	isDue   bool      // the record's due time has passed
 	saved   bool
-	intent  *order   // the order a change is about to be sent for
+	intent  *intent  // the change that is about to be sent
+	recheck bool     // the next save makes the request wait, see clear
 	library shelf    // everything the server has: decides on work, never shown
 	visible *shelf   // what the person who asked can see, once read
 	trouble []string // what to tell those who approve
@@ -60,7 +61,21 @@ type job struct {
 
 func (j *job) mediaType() string { return j.record.GetTitle().GetMediaType() }
 
-func (j *job) pending() bool { return j.record.GetApproval() == pendingApproval }
+// intent is a change that is noted in the record but not sent yet.
+type intent struct {
+	order  *order
+	server string // where the order was before
+}
+
+// pending reports a request that must not be ordered: it waits for approval,
+// or the host did not say that it may go on.
+func (j *job) pending() bool {
+	switch j.record.GetApproval() {
+	case pluginv1.RequestApproval_REQUEST_APPROVAL_NOT_NEEDED, pluginv1.RequestApproval_REQUEST_APPROVAL_GRANTED:
+		return false
+	}
+	return true
+}
 
 // later asks to look again after d. The earliest wins.
 func (j *job) later(d time.Duration) { j.at(j.now().Add(d)) }
@@ -94,10 +109,10 @@ func (j *job) run(ctx context.Context) error {
 	switch {
 	case !j.data.open():
 	case j.pending():
-		j.tell(ctx, "approvers", "submitted", "submitted", quoted(j.record.GetTitle())+" was requested"+j.versionWords()+" and waits for approval.")
+		j.askApproval(ctx)
 	default:
 		if j.record.GetApproval() == pluginv1.RequestApproval_REQUEST_APPROVAL_GRANTED {
-			j.tell(ctx, "requester", "approved", "approved", "Your request for "+quoted(j.record.GetTitle())+" was approved.")
+			j.tell(ctx, "requester", "approved", "approved:"+strconv.Itoa(j.data.Asked), "Your request for "+quoted(j.record.GetTitle())+" was approved.")
 		}
 		for _, o := range j.data.Orders {
 			if !o.open() {
@@ -275,18 +290,11 @@ func (j *job) follow(ctx context.Context, o *order) error {
 			return nil
 		}
 
-		// Whoever finds the note after a crash looks the order up before
-		// sending it again, and not before this write is over.
 		server := o.Server
-		o.Note.Begin(write, j.now())
-		o.Server, j.intent = found.address(), o
-		if err := j.save(ctx, o.Note.SentAt.Add(settleTime)); err != nil {
+		if err := j.clear(ctx, o, write, found.address()); err != nil {
 			return err
 		}
-		if j.intent == nil {
-			return errStale // the host stopped it; look at the record again
-		}
-		j.intent = nil
+		j.due = before // send says when, if it fails
 		if err := j.send(ctx, o, write, wanted, kind); err != nil {
 			if o.Note.Sent == "" && o.Note.EntryID == 0 {
 				o.Server = server // nothing of it is there
@@ -295,6 +303,38 @@ func (j *job) follow(ctx context.Context, o *order) error {
 		}
 	}
 	j.later(time.Minute) // the service does not keep what it is told
+	return nil
+}
+
+// clear gets Silo's word that a change may be sent, and notes it in the same
+// step. Silo checks a person's access and the approval when a waiting request
+// starts working and not after that, so the request waits first: what was
+// allowed when it was made, or when the last change was sent, may not be now.
+//
+// Whoever finds the note after a crash looks the order up before sending it
+// again, and not before this change is over.
+func (j *job) clear(ctx context.Context, o *order, write *arr.Write, address string) error {
+	if j.record.GetPhase() != waiting {
+		j.recheck = true
+		err := j.save(ctx, j.now())
+		j.recheck = false
+		if err != nil {
+			return err
+		}
+		if j.pending() || j.data.End != nil {
+			return errStale // look at the request as it is now
+		}
+	}
+	j.intent = &intent{o, o.Server}
+	o.Note.Begin(write, j.now())
+	o.Server = address
+	if err := j.save(ctx, o.Note.SentAt.Add(settleTime)); err != nil {
+		return err
+	}
+	if j.intent == nil || j.pending() || j.data.End != nil {
+		return errStale
+	}
+	j.intent = nil
 	return nil
 }
 
@@ -484,7 +524,7 @@ func (j *job) outage(o *order, wanted []*part, kind string, err error) {
 		return
 	}
 	for _, p := range wanted {
-		p.View = view{Phase: working, Label: "Waiting for " + kind}
+		p.View = view{Phase: waiting, Label: "Waiting for " + kind}
 		if unavailable, ok := errors.AsType[*arr.UnavailableError](err); ok {
 			p.View.Detail = unavailable.Reason
 		}
@@ -546,6 +586,11 @@ func (j *job) tell(ctx context.Context, audience, kind, key, text string) {
 
 const maxTold = 50
 
+func (j *job) askApproval(ctx context.Context) {
+	j.tell(ctx, "approvers", "submitted", "submitted:"+strconv.Itoa(j.data.Asked),
+		quoted(j.record.GetTitle())+" was requested"+j.versionWords()+" and waits for approval.")
+}
+
 func (j *job) versionWords() string {
 	if len(j.data.Orders) > 1 {
 		return " in Standard and 4K"
@@ -571,12 +616,14 @@ func (j *job) finishEnded(ctx context.Context) error {
 	return j.save(ctx, time.Time{})
 }
 
-// save writes the record as data has it. When the host rules that the request
-// may not go on, it saves that instead, and the caller finds it in data.End or
-// in pending.
+// save writes the record as data has it. The host has the last word on
+// whether the request may go on, and says so with a problem or with the
+// approval of the record it returns. When it may not, save takes the intent
+// back and writes the request as waiting for approval or ended.
 func (j *job) save(ctx context.Context, due time.Time) error {
-	for range 3 {
-		if err := j.data.render(j.record, j.pending()); err != nil {
+	for range 4 {
+		pending := j.pending()
+		if err := j.data.render(j.record, pending); err != nil {
 			return err
 		}
 		if j.record.GetPhase() == ended && j.data.End == nil {
@@ -586,8 +633,17 @@ func (j *job) save(ctx context.Context, due time.Time) error {
 				return err
 			}
 		}
+		active := j.data.open() && j.data.End == nil
+		switch {
+		case active && j.intent != nil:
+			// The host takes no working record that waits for approval, so the
+			// check and the note are one step.
+			j.record.Phase = working
+		case active && j.recheck:
+			j.record.Phase = waiting
+		}
 		j.record.DueAt = nil
-		if !due.IsZero() && (j.data.open() && j.data.End == nil) {
+		if active && !due.IsZero() {
 			j.record.DueAt = timestamppb.New(due)
 		}
 		written, problem, err := j.host.Commit(ctx, update(j.record), "")
@@ -597,7 +653,15 @@ func (j *job) save(ctx context.Context, due time.Time) error {
 		switch problem.GetCode() {
 		case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_UNSPECIFIED:
 			j.record, j.saved = written[0], true
-			return nil
+			if !active || j.pending() == pending {
+				return nil
+			}
+			// It was written as one and is the other by now.
+			due = j.now()
+			if j.pending() {
+				j.sendBack(ctx)
+				due = time.Time{}
+			}
 		case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_STALE:
 			return errStale
 		case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_PERMISSION:
@@ -611,8 +675,8 @@ func (j *job) save(ctx context.Context, due time.Time) error {
 				continue
 			}
 			j.record.Approval = pendingApproval
+			j.sendBack(ctx)
 			due = time.Time{}
-			j.dropIntent()
 		default:
 			return fmt.Errorf("saving request %s: %s", j.record.GetId(), problem.GetCode())
 		}
@@ -620,12 +684,22 @@ func (j *job) save(ctx context.Context, due time.Time) error {
 	return fmt.Errorf("saving request %s: the host keeps refusing it", j.record.GetId())
 }
 
-// dropIntent takes back a change that will not be sent.
+// sendBack turns the request into one that waits for approval.
+func (j *job) sendBack(ctx context.Context) {
+	j.dropIntent()
+	j.data.Asked++
+	j.askApproval(ctx)
+}
+
+// dropIntent takes back a change that will not be sent, so nobody takes it for
+// one that is on its way.
 func (j *job) dropIntent() {
 	if j.intent != nil {
-		j.intent.Note.Abort()
+		j.intent.order.Note.Abort()
+		j.intent.order.Server = j.intent.server
 		j.intent = nil
 	}
+	j.recheck = false
 }
 
 // drawnAs reports whether the record already shows and holds what data says.

@@ -34,9 +34,9 @@ func fits(files []*pluginv1.LibraryFileFacts, version string, any bool) bool {
 	return false
 }
 
-// count returns how many of a part's episodes are there, and how many aired
-// ones are not. A movie counts as one. The regular seasons make up a whole
-// series.
+// count returns how many of a part's episodes are there, and how many are
+// missing: those that aired, or all of them while none has. A movie counts as
+// one. The regular seasons make up a whole series.
 func (s shelf) count(p partKey, any bool) (have, missing int) {
 	if s.facts == nil {
 		return 0, 0
@@ -47,17 +47,32 @@ func (s shelf) count(p partKey, any bool) (have, missing int) {
 		}
 		return 0, 1
 	}
+	aired, upcoming := 0, 0
 	for _, season := range s.facts.GetSeasons() {
 		if p.season == arr.WholeTitle && season.GetNumber() <= 0 || p.season != arr.WholeTitle && int(season.GetNumber()) != p.season {
 			continue
 		}
 		for _, episode := range season.GetEpisodes() {
-			if fits(episode.GetFiles(), p.version, any) {
+			there := fits(episode.GetFiles(), p.version, any)
+			if there {
 				have++
-			} else if date := episode.GetAirDate(); date != "" && date <= s.today {
-				missing++
+			}
+			switch date := episode.GetAirDate(); {
+			case date == "":
+			case date > s.today:
+				if !there {
+					upcoming++
+				}
+			default:
+				aired++
+				if !there {
+					missing++
+				}
 			}
 		}
+	}
+	if aired == 0 {
+		missing = upcoming // an early file does not make the season
 	}
 	return have, missing
 }

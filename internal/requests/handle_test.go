@@ -1,0 +1,869 @@
+package requests
+
+import (
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr/arrtest"
+)
+
+func TestMovieFromRequestToLibrary(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.shows(id, waiting, "Requested")
+	w.deliver()
+	w.shows(id, working, "Searching")
+	if got := w.radarr.Commands(); !slices.Equal(got, []string{"MoviesSearch [101]"}) {
+		t.Errorf("searches = %v, want only the one of the add", got)
+	}
+	if len(w.radarr4.Writes()) != 0 {
+		t.Error("a plain request reached the 4K server")
+	}
+
+	w.radarr.SetQueue(arrtest.Download{ID: "a", EntryID: 101, Status: "downloading", State: "downloading", Size: 1000, Left: 400})
+	w.pass(time.Minute)
+	w.shows(id, working, "Downloading")
+	if part := w.record(id).Parts[0]; part.Done != 600 || part.Total != 1000 {
+		t.Errorf("progress = %d of %d, want 600 of 1000", part.Done, part.Total)
+	}
+	if wait := w.record(id).DueAt.AsTime().Sub(w.clock.now()); wait > 30*time.Second {
+		t.Errorf("looks again in %s while something downloads", wait)
+	}
+
+	w.radarr.SetQueue()
+	w.radarr.Change(438631, func(m *arrtest.Movie) { m.Resolution = 1080 })
+	w.pass(time.Minute)
+	w.shows(id, working, "Downloaded")
+	w.inLibrary(dune, movieFacts(1080))
+	w.shows(id, done, "Available")
+	w.offers(id)
+	if w.record(id).DueAt != nil {
+		t.Error("a finished request is still due")
+	}
+	w.told("requester available: “Dune” (2021) is available.")
+	if got := w.radarr.Count(addMovie); got != 1 {
+		t.Errorf("%d adds, want 1", got)
+	}
+}
+
+func TestUnreleasedMovieWaitsAndIsSearchedOnRelease(t *testing.T) {
+	w := newWorld(t)
+	w.radarr.Put(arrtest.Movie{TMDBID: 438631, Title: "Dune", Profile: arrtest.ProfileHD, Release: start.AddDate(0, 0, 10)})
+	id := w.request(alice, dune, nil)
+	w.pass(time.Hour)
+	w.shows(id, waiting, "Not released yet")
+	if got := w.record(id).Detail; got != "Expected on 11 March 2027." {
+		t.Errorf("detail = %q", got)
+	}
+	if wait := w.record(id).DueAt.AsTime().Sub(w.clock.now()); wait < time.Hour {
+		t.Errorf("looks again in %s while there is nothing to have", wait)
+	}
+	if got := w.radarr.Commands(); len(got) != 0 {
+		t.Errorf("searched before the release: %v", got)
+	}
+	w.pass(11 * 24 * time.Hour)
+	w.shows(id, working, "Searching")
+	if got := w.radarr.Commands(); len(got) != 1 {
+		t.Errorf("searches = %v, want one on release", got)
+	}
+}
+
+// Each test below is a row of the deletion table.
+
+func TestFileDeletedEntryKeptCanBeRequestedAgain(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.deliver()
+	w.radarr.Change(438631, func(m *arrtest.Movie) { m.Resolution = 1080 })
+	w.inLibrary(dune, movieFacts(1080))
+	w.shows(id, done, "Available")
+
+	// Radarr stops monitoring what was deleted from disk.
+	w.radarr.Change(438631, func(m *arrtest.Movie) { m.Resolution, m.Monitored = 0, false })
+	w.inLibrary(dune, movieFacts())
+	w.shows(id, removed, "Removed")
+	searches := len(w.radarr.Commands())
+	w.pass(48 * time.Hour)
+	if w.radarr.Movie(438631).Monitored || len(w.radarr.Commands()) != searches {
+		t.Fatal("the plugin fetched a deleted movie again by itself")
+	}
+
+	again := w.request(bob, dune, nil)
+	w.deliver()
+	w.shows(again, working, "Searching")
+	if !w.radarr.Movie(438631).Monitored || len(w.radarr.Commands()) != searches+1 {
+		t.Errorf("monitored = %v, searches = %v, want it monitored and searched once more", w.radarr.Movie(438631).Monitored, w.radarr.Commands())
+	}
+	w.shows(id, removed, "Removed")
+	if got := w.radarr.Count(addMovie); got != 1 {
+		t.Errorf("%d adds, want 1", got)
+	}
+}
+
+func TestEntryDeletedWhileWaiting(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.deliver()
+	w.radarr.Delete(438631)
+	w.pass(time.Hour)
+	w.shows(id, ended, "Removed from Radarr")
+	w.offers(id, actRetry)
+	w.told("requester failed: “Dune” (2021) was removed from Radarr before it arrived.")
+	w.pass(48 * time.Hour)
+	if got := w.radarr.Count(addMovie); got != 1 {
+		t.Fatalf("%d adds: the plugin ordered a removed movie again by itself", got)
+	}
+	if resp := w.do(boss, kindRetry, id); resp.GetDone() == nil {
+		t.Fatalf("retry: %v", resp)
+	}
+	w.deliver()
+	w.shows(id, working, "Searching")
+	if got := w.radarr.Count(addMovie); got != 2 {
+		t.Errorf("%d adds after a retry, want 2", got)
+	}
+}
+
+func TestEntryAndFileDeletedIsAddedFromScratch(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.deliver()
+	w.radarr.Change(438631, func(m *arrtest.Movie) { m.Resolution = 1080 })
+	w.inLibrary(dune, movieFacts(1080))
+	w.radarr.Delete(438631)
+	w.inLibrary(dune, movieFacts())
+	w.shows(id, removed, "Removed")
+	again := w.request(alice, dune, nil)
+	w.deliver()
+	w.shows(again, working, "Searching")
+	if got := w.radarr.Count(addMovie); got != 2 {
+		t.Errorf("%d adds, want 2", got)
+	}
+}
+
+func TestEntryDeletedFileKeptStaysAvailable(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.deliver()
+	w.radarr.Change(438631, func(m *arrtest.Movie) { m.Resolution = 1080 })
+	w.inLibrary(dune, movieFacts(1080))
+	w.radarr.Delete(438631)
+	w.inLibrary(dune, movieFacts(1080))
+	w.pass(48 * time.Hour)
+	w.shows(id, done, "Available")
+}
+
+// The entry goes while Silo is still to find the file it left behind.
+func TestEntryDeletedAfterDownloadWaitsForTheLibrary(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.deliver()
+	w.radarr.Change(438631, func(m *arrtest.Movie) { m.Resolution = 1080 })
+	w.pass(5 * time.Minute)
+	w.radarr.Delete(438631)
+	w.pass(30 * time.Minute)
+	w.shows(id, working, "Downloaded")
+	w.inLibrary(dune, movieFacts(1080))
+	w.shows(id, done, "Available")
+}
+
+func TestFileDeletedBeforeSiloSawIt(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.deliver()
+	w.radarr.Change(438631, func(m *arrtest.Movie) { m.Resolution = 1080 })
+	w.pass(5 * time.Minute)
+	w.radarr.Change(438631, func(m *arrtest.Movie) { m.Resolution = 0 })
+	w.pass(5 * time.Minute)
+	if w.record(id).Phase == removed {
+		t.Fatal("a file that is being replaced counted as deleted")
+	}
+	w.pass(time.Hour)
+	w.shows(id, removed, "Removed")
+	w.request(bob, dune, nil) // nothing holds the title any more
+}
+
+func TestOnlyThe4KCopyIsDeleted(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, []string{standard, uhd})
+	w.deliver()
+	w.inLibrary(dune, movieFacts(1080, 2160))
+	w.shows(id, done, "Available")
+	w.inLibrary(dune, movieFacts(1080))
+	w.shows(id, done, "Available")
+	if got := w.record(id).Detail; got != "4K was deleted." {
+		t.Errorf("detail = %q", got)
+	}
+	if got := w.parts(id); !slices.Equal(got, []string{"Standard: Available", "4K: Removed. It was deleted from the library."}) {
+		t.Errorf("parts = %q", got)
+	}
+	if resp := w.act(bob, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune}); resp.GetRefused().GetCode() != "available" {
+		t.Errorf("Standard can be requested although it is there: %v", resp)
+	}
+	w.request(bob, dune, []string{uhd})
+}
+
+func TestOnlyOneSeasonIsDeleted(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, arcane, nil, 1, 2)
+	w.deliver()
+	w.inLibrary(arcane, seriesFacts(join(season(1, 1080), season(2, 1080))))
+	w.shows(id, done, "Available")
+	w.inLibrary(arcane, seriesFacts(season(2, 1080)))
+	if got := w.parts(id); !slices.Equal(got, []string{"Season 1: Removed. It was deleted from the library.", "Season 2: Available"}) {
+		t.Errorf("parts = %q", got)
+	}
+	w.request(bob, arcane, nil, 1)
+}
+
+func TestOutageIsNoDeletion(t *testing.T) {
+	for name, intercept := range map[string]func(http.ResponseWriter, *http.Request) bool{
+		"no connection":    down,
+		"gateway error":    answer(502, "bad gateway"),
+		"key rejected":     answer(401, ""),
+		"not found":        answer(404, ""),
+		"login page":       answer(200, "<html>sign in</html>"),
+		"empty answer":     answer(200, ""),
+		"null":             answer(200, "null"),
+		"redirect to SSO":  func(w http.ResponseWriter, r *http.Request) bool { http.Redirect(w, r, "/login", 302); return true },
+		"starting service": answer(503, `{"message":"Radarr is starting up"}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			id := w.request(alice, dune, nil)
+			w.deliver()
+			before := w.record(id)
+			w.radarr.Intercept = intercept
+			w.pass(72 * time.Hour)
+			after := w.record(id)
+			if after.Phase != before.Phase || after.Label != before.Label || after.Detail != before.Detail || !slices.Equal(w.parts(id), []string{"Standard: Searching"}) {
+				t.Errorf("an outage changed the request to %v %q %q %q", after.Phase, after.Label, after.Detail, w.parts(id))
+			}
+			if wait := after.DueAt.AsTime().Sub(w.clock.now()); wait > 30*time.Minute {
+				t.Errorf("looks again in %s", wait)
+			}
+			w.radarr.Intercept = nil
+			w.radarr.Change(438631, func(m *arrtest.Movie) { m.Resolution = 1080 })
+			w.pass(time.Hour)
+			w.shows(id, working, "Downloaded")
+		})
+	}
+}
+
+func TestOrderWaitsForAServiceThatIsDown(t *testing.T) {
+	w := newWorld(t)
+	w.radarr.Intercept = down
+	id := w.request(alice, dune, []string{standard, uhd})
+	w.pass(3 * time.Hour)
+	if got := w.parts(id); !slices.Equal(got, []string{"Standard: Waiting for Radarr. Radarr is not answering.", "4K: Searching"}) {
+		t.Errorf("parts = %q", got)
+	}
+	w.radarr.Intercept = nil
+	w.pass(time.Hour)
+	if got := w.parts(id); !slices.Equal(got, []string{"Standard: Searching", "4K: Searching"}) {
+		t.Errorf("parts = %q", got)
+	}
+	if a, b := w.radarr.Count(addMovie), w.radarr4.Count(addMovie); a != 1 || b != 1 {
+		t.Errorf("adds = %d and %d, want one each", a, b)
+	}
+}
+
+func TestChangedServiceAddress(t *testing.T) {
+	t.Run("same server moved", func(t *testing.T) {
+		w := newWorld(t)
+		id := w.request(alice, dune, nil)
+		w.deliver()
+		w.radarr.Move()
+		w.configure(func(s settings) { s["radarr"].URL = w.radarr.URL })
+		w.pass(time.Hour)
+		w.shows(id, working, "Searching")
+		if got := w.radarr.Count(addMovie); got != 1 {
+			t.Errorf("%d adds, want 1", got)
+		}
+	})
+	t.Run("another server", func(t *testing.T) {
+		w := newWorld(t)
+		id := w.request(alice, dune, nil)
+		w.deliver()
+		other := arrtest.NewRadarr(t, w.clock.now, duneTV)
+		w.configure(func(s settings) { s["radarr"].URL = other.URL })
+		w.pass(48 * time.Hour)
+		w.shows(id, attention, "Needs attention")
+		if got := other.Writes(); len(got) != 0 {
+			t.Fatalf("the other server got %v without anyone asking", got)
+		}
+		// Back at the first one, the order goes on where it was.
+		w.configure(func(s settings) { s["radarr"].URL = w.radarr.URL })
+		w.pass(2 * time.Hour)
+		w.shows(id, working, "Searching")
+		w.configure(func(s settings) { s["radarr"].URL = other.URL })
+		w.pass(2 * time.Hour)
+		w.offers(id, actRetry, actCancel)
+		w.do(boss, kindRetry, id)
+		w.deliver()
+		w.shows(id, working, "Searching")
+		if a, b := w.radarr.Count(addMovie), other.Count(addMovie); a != 1 || b != 1 {
+			t.Errorf("adds = %d and %d, want one each", a, b)
+		}
+	})
+	// A deleted entry must not be ordered anew because the address changed
+	// back and forth in the meantime.
+	t.Run("deleted while away", func(t *testing.T) {
+		w := newWorld(t)
+		id := w.request(alice, dune, nil)
+		w.deliver()
+		other := arrtest.NewRadarr(t, w.clock.now, duneTV)
+		w.configure(func(s settings) { s["radarr"].URL = other.URL })
+		w.pass(time.Hour)
+		w.radarr.Delete(438631)
+		w.configure(func(s settings) { s["radarr"].URL = w.radarr.URL })
+		w.pass(2 * time.Hour)
+		w.shows(id, ended, "Removed from Radarr")
+	})
+}
+
+func TestTwoVersionsOfOneTitle(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, []string{standard, uhd})
+	if got := w.record(id).Permissions; !slices.Equal(got, []string{"request", "request.4k"}) {
+		t.Errorf("permissions = %v", got)
+	}
+	w.deliver()
+	if a, b := w.radarr.Movie(438631), w.radarr4.Movie(438631); a == nil || b == nil || a.Profile != arrtest.ProfileHD || b.Profile != arrtest.ProfileUHD {
+		t.Fatalf("Radarr has %+v, 4K Radarr has %+v", a, b)
+	}
+	w.inLibrary(dune, movieFacts(1080))
+	w.shows(id, working, "Searching")
+	if got := w.parts(id); !slices.Equal(got, []string{"Standard: Available", "4K: Searching"}) {
+		t.Errorf("parts = %q", got)
+	}
+	w.told("requester available: “Dune” (2021) is available.")
+	w.inLibrary(dune, movieFacts(1080, 1600)) // a cropped 4K film
+	w.shows(id, done, "Available")
+	w.told("requester available: “Dune” (2021) is available in 4K.")
+}
+
+// A 4K file does not stand in for a Standard copy that can be asked for on its
+// own, unless it is what the Standard server delivered.
+func TestWhatCountsAsStandard(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.deliver()
+	w.inLibrary(dune, movieFacts(2160))
+	w.shows(id, working, "Searching")
+	w.radarr.Change(438631, func(m *arrtest.Movie) { m.Resolution = 2160 })
+	w.pass(time.Hour)
+	w.shows(id, done, "Available")
+
+	w = newWorld(t)
+	w.configure(func(s settings) { delete(s, "radarr_4k") })
+	id = w.request(alice, dune, nil)
+	w.inLibrary(dune, movieFacts(2160))
+	w.shows(id, done, "Available")
+}
+
+func TestTitleThatArrivesAnotherWayIsNotOrdered(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.inLibrary(dune, movieFacts(1080))
+	w.shows(id, done, "Available")
+	w.pass(time.Hour)
+	if got := w.radarr.Writes(); len(got) != 0 {
+		t.Errorf("Radarr got %v", got)
+	}
+}
+
+func TestPendingRequestWhoseTitleArrives(t *testing.T) {
+	w := newWorld(t)
+	w.host.grants[alice]["request"] = needsAsking
+	id := w.request(alice, dune, nil)
+	w.inLibrary(dune, movieFacts(1080))
+	w.shows(id, ended, "Available")
+	w.offers(id)
+}
+
+func TestSeasonsOfASeriesSonarrHas(t *testing.T) {
+	w := newWorld(t)
+	existing := arcaneIn()
+	existing.Profile, existing.Monitored, existing.MonitorNewItems = arrtest.ProfileHD, true, "none"
+	existing.Seasons = map[int]bool{1: true}
+	for _, e := range existing.Episodes {
+		e.Monitored, e.HasFile = e.Season == 1, e.Season == 1
+	}
+	w.sonarr.Put(existing)
+	w.inLibrary(arcane, seriesFacts(season(1, 1080)))
+
+	id := w.request(alice, arcane, nil, 2, 3)
+	w.deliver()
+	if got := w.sonarr.Commands(); !slices.Equal(got, []string{"SeasonSearch 2"}) {
+		t.Errorf("searches = %v, want one for the season that aired", got)
+	}
+	if got := strings.Join(w.sonarr.Monitored(arcTVDB), " "); got != "S1E1 S1E2 S1E3 S2E1 S2E2 S2E3 S3E1 S3E2 S3E3" {
+		t.Errorf("monitored = %s", got)
+	}
+	if got := w.parts(id); !slices.Equal(got, []string{"Season 2: Searching", "Season 3: Not released yet. The next episode airs on 1 April 2027."}) {
+		t.Errorf("parts = %q", got)
+	}
+	w.shows(id, working, "Searching")
+	w.inLibrary(arcane, seriesFacts(join(season(1, 1080), season(2, 1080))))
+	w.shows(id, waiting, "Not released yet")
+	if got := w.record(id).Detail; got != "1 of 2 are available. Season 3: The next episode airs on 1 April 2027." {
+		t.Errorf("detail = %q", got)
+	}
+}
+
+// One season in Silo can be two in Sonarr.
+func TestSeasonsAreMatchedByAirDate(t *testing.T) {
+	w := newWorld(t)
+	first := start.AddDate(-1, 0, 0)
+	split := arrtest.Series{TVDBID: arcTVDB, TMDBID: 94605, Title: "Arcane", Profile: arrtest.ProfileHD, Monitored: true, Episodes: slices.Concat(
+		arrtest.Weekly(1, 3, start.AddDate(-3, 0, 0)), arrtest.Weekly(2, 2, first), arrtest.Weekly(3, 4, first.AddDate(0, 0, 14)),
+	)}
+	w.sonarr.Put(split)
+	facts := &pluginv1.LibraryTitleFacts{Present: true, Seasons: []*pluginv1.LibrarySeasonFacts{{Number: 2}}}
+	for i := range 4 { // season 2 in Silo: Sonarr's season 2 and half of its season 3
+		facts.Seasons[0].Episodes = append(facts.Seasons[0].Episodes, &pluginv1.LibraryEpisodeFacts{
+			Number: int32(i + 1), AirDate: first.AddDate(0, 0, 7*i).Format(time.DateOnly),
+		})
+	}
+	w.inLibrary(arcane, facts)
+	w.request(alice, arcane, nil, 2)
+	w.deliver()
+	if got := strings.Join(w.sonarr.Monitored(arcTVDB), " "); got != "S2E1 S2E2 S3E1 S3E2" {
+		t.Errorf("monitored = %s", got)
+	}
+	if got := w.sonarr.Commands(); !slices.Equal(got, []string{"SeasonSearch 2", "EpisodeSearch [3001 3002]"}) {
+		t.Errorf("searches = %v", got)
+	}
+}
+
+func TestWholeSeries(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, arcane, nil)
+	w.deliver()
+	if got := w.sonarr.Commands(); !slices.Equal(got, []string{"MissingEpisodeSearch all"}) {
+		t.Errorf("searches = %v, want only Sonarr's own", got)
+	}
+	w.shows(id, working, "Searching")
+	w.inLibrary(arcane, seriesFacts(season(1, 1080)))
+	w.shows(id, working, "Searching")
+	w.inLibrary(arcane, seriesFacts(join(season(1, 1080), season(2, 1080))))
+	w.shows(id, done, "Available")
+}
+
+// The first request of a whole series after others took single seasons.
+func TestWholeSeriesSonarrHas(t *testing.T) {
+	w := newWorld(t)
+	existing := arcaneIn()
+	existing.Profile, existing.MonitorNewItems = arrtest.ProfileHD, "none"
+	w.sonarr.Put(existing)
+	w.request(alice, arcane, nil)
+	w.deliver()
+	if got := w.sonarr.Commands(); !slices.Equal(got, []string{"SeasonSearch 1", "SeasonSearch 2"}) {
+		t.Errorf("searches = %v", got)
+	}
+	if got := len(w.sonarr.Monitored(arcTVDB)); got != 9 {
+		t.Errorf("%d episodes are monitored, want 9", got)
+	}
+}
+
+func TestSlowAddIsWaitedFor(t *testing.T) {
+	w := newWorld(t)
+	w.sonarr.SlowAdd = true
+	id := w.request(alice, arcane, nil, 1)
+	w.pass(20 * time.Minute)
+	w.shows(id, working, "Adding to Sonarr")
+	w.sonarr.FinishAdds()
+	w.pass(time.Minute)
+	w.shows(id, working, "Searching")
+	if got := w.sonarr.Count(addSeries); got != 1 {
+		t.Errorf("%d adds, want 1", got)
+	}
+}
+
+func TestSeriesWithOnlyATMDBNumber(t *testing.T) {
+	w := newWorld(t)
+	title := &pluginv1.RequestTitle{MediaType: series, ExternalIds: map[string]string{"tmdb": "94605"}, Name: "Arcane"}
+	id := w.request(alice, title, nil, 1)
+	w.deliver()
+	w.shows(id, working, "Searching")
+	if !w.sonarr.Has(arcTVDB) {
+		t.Error("the series was not added")
+	}
+}
+
+func TestMonitorMoviesOffNeverSearches(t *testing.T) {
+	for name, there := range map[string]bool{"new movie": false, "movie Radarr has": true} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			w.configure(func(s settings) { s["radarr"].MonitorMovies = false })
+			if there {
+				w.radarr.Put(arrtest.Movie{TMDBID: 438631, Title: "Dune", Profile: arrtest.ProfileHD})
+			}
+			id := w.request(alice, dune, nil)
+			w.pass(24 * time.Hour)
+			w.shows(id, working, "Added to Radarr")
+			if got := w.radarr.Commands(); len(got) != 0 || w.radarr.Movie(438631).Monitored {
+				t.Errorf("searches = %v, monitored = %v", got, w.radarr.Movie(438631).Monitored)
+			}
+		})
+	}
+}
+
+func TestSearchOff(t *testing.T) {
+	w := newWorld(t)
+	w.configure(func(s settings) { s["radarr"].SearchOnAdd, s["sonarr"].SearchOnAdd = false, false })
+	existing := arcaneIn()
+	existing.Profile = arrtest.ProfileHD
+	w.sonarr.Put(existing)
+	m, s := w.request(alice, dune, nil), w.request(alice, arcane, nil, 1)
+	w.pass(24 * time.Hour)
+	w.shows(m, working, "Waiting for a release")
+	w.shows(s, working, "Waiting for a release")
+	if a, b := w.radarr.Commands(), w.sonarr.Commands(); len(a)+len(b) != 0 {
+		t.Errorf("searches = %v %v", a, b)
+	}
+}
+
+func TestQualityProfileHasToFitTheVersion(t *testing.T) {
+	for name, test := range map[string]struct {
+		slot     string
+		profile  int
+		versions []string
+		detail   string
+	}{
+		"Standard that can fetch 4K": {"radarr", arrtest.ProfileAny, []string{standard}, "Radarr: the quality profile “Any” also allows 4K."},
+		"4K that cannot":             {"radarr_4k", arrtest.ProfileHD, []string{uhd}, "Radarr: the quality profile “HD-1080p” does not allow 4K."},
+		"deleted profile":            {"radarr", 99, []string{standard}, "Radarr no longer has the quality profile in the plugin's settings."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			w.configure(func(s settings) { s[test.slot].QualityProfileID = test.profile })
+			id := w.request(alice, dune, test.versions)
+			w.pass(3 * time.Hour)
+			w.shows(id, attention, "Needs attention")
+			w.told("approvers failed: “Dune” (2021) needs attention: " + test.detail)
+			if got := append(w.radarr.Writes(), w.radarr4.Writes()...); len(got) != 0 {
+				t.Fatalf("sent %v", got)
+			}
+			if strings.Contains(w.record(id).Reason, "“") {
+				t.Errorf("the requester reads the profile's name: %q", w.record(id).Reason)
+			}
+			// It goes on by itself once the settings are right.
+			w.configure(func(s settings) {
+				s["radarr"].QualityProfileID, s["radarr_4k"].QualityProfileID = arrtest.ProfileHD, arrtest.ProfileUHD
+			})
+			w.pass(2 * time.Hour)
+			w.shows(id, working, "Searching")
+		})
+	}
+	t.Run("entry with another profile", func(t *testing.T) {
+		w := newWorld(t)
+		w.radarr.Put(arrtest.Movie{TMDBID: 438631, Title: "Dune", Profile: arrtest.ProfileAny})
+		id := w.request(alice, dune, nil)
+		w.pass(time.Hour)
+		w.shows(id, attention, "Needs attention")
+		if got := w.radarr.Writes(); len(got) != 0 {
+			t.Errorf("sent %v", got)
+		}
+	})
+}
+
+func TestRefusedAdd(t *testing.T) {
+	w := newWorld(t)
+	w.configure(func(s settings) { s["radarr"].RootFolder = "/gone" })
+	id := w.request(alice, dune, nil)
+	w.deliver()
+	w.shows(id, attention, "Needs attention")
+	if reason := w.record(id).Reason; strings.Contains(reason, "/gone") {
+		t.Errorf("the requester reads a server path: %q", reason)
+	}
+	w.told("approvers failed: “Dune” (2021) was turned down by Radarr: Root folder '/gone' does not exist.")
+	w.pass(48 * time.Hour)
+	if got := w.radarr.Count(addMovie); got > 8 {
+		t.Errorf("%d tries in two days", got)
+	}
+	// Nothing went to the old address, so a new one is no reason to ask.
+	w.radarr.Move()
+	w.configure(func(s settings) { s["radarr"].RootFolder, s["radarr"].URL = arrtest.Folder, w.radarr.URL })
+	w.do(boss, kindRetry, id)
+	w.deliver()
+	w.shows(id, working, "Searching")
+}
+
+func TestFailedDownload(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.deliver()
+	w.radarr.SetQueue(arrtest.Download{ID: "a", EntryID: 101, Status: "failed", State: "failed"})
+	w.pass(20 * time.Minute)
+	w.shows(id, working, "Searching")
+	w.radarr.StopRedownloads()
+	w.pass(20 * time.Minute)
+	w.shows(id, attention, "Download failed")
+	searches := len(w.radarr.Commands())
+	w.pass(24 * time.Hour)
+	if got := len(w.radarr.Commands()); got != searches {
+		t.Fatalf("searched %d times more by itself", got-searches)
+	}
+	w.do(boss, kindRetry, id)
+	w.deliver()
+	w.shows(id, working, "Searching")
+	if got := len(w.radarr.Commands()); got != searches+1 {
+		t.Errorf("%d searches after a retry, want 1", got-searches)
+	}
+}
+
+func TestMonitoringTurnedOffInRadarrIsLeftOff(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.deliver()
+	w.radarr.Change(438631, func(m *arrtest.Movie) { m.Monitored = false })
+	w.pass(24 * time.Hour)
+	w.shows(id, attention, "Not monitored")
+	if w.radarr.Movie(438631).Monitored {
+		t.Fatal("the plugin overruled an administrator")
+	}
+	w.do(boss, kindRetry, id)
+	w.deliver()
+	if !w.radarr.Movie(438631).Monitored {
+		t.Error("a retry did not turn monitoring on")
+	}
+}
+
+func TestDownloadedButNeverFound(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.deliver()
+	w.radarr.Change(438631, func(m *arrtest.Movie) { m.Resolution = 1080 })
+	w.pass(25 * time.Hour)
+	w.shows(id, attention, "Not in the library")
+	w.inLibrary(dune, movieFacts(1080))
+	w.shows(id, done, "Available")
+}
+
+func TestTitleInALibraryTheRequesterCannotOpen(t *testing.T) {
+	w := newWorld(t)
+	w.host.hidden[alice] = true
+	w.inLibrary(dune, movieFacts(1080))
+	id := w.request(alice, dune, nil)
+	w.pass(24 * time.Hour)
+	w.shows(id, attention, "Needs attention")
+	if got := w.radarr.Writes(); len(got) != 0 {
+		t.Errorf("ordered what is there: %v", got)
+	}
+	if text := w.record(id).Reason + w.record(id).Detail; strings.Contains(text, "library") {
+		t.Errorf("the requester learns of the library: %q", text)
+	}
+	w.host.hidden[alice] = false
+	w.inLibrary(dune, movieFacts(1080))
+	w.shows(id, done, "Available")
+}
+
+func TestAnimeGoesToItsOwnFolder(t *testing.T) {
+	w := newWorld(t)
+	anime := arcaneIn()
+	anime.Anime = true
+	w.sonarr = arrtest.NewSonarr(t, w.clock.now, anime)
+	w.configure(func(s settings) {
+		s["sonarr"].URL = w.sonarr.URL
+		s["sonarr"].AnimeEnabled, s["sonarr"].AnimeRootFolder, s["sonarr"].AnimeTags = true, "/anime", []int{7}
+	})
+	w.request(alice, arcane, nil)
+	w.deliver()
+	if p := w.sonarr.Payload; p["rootFolderPath"] != "/anime" || p["seriesType"] != "anime" || len(p["tags"].([]any)) != 1 {
+		t.Errorf("added with %v", p)
+	}
+}
+
+func TestWatchlistRemoval(t *testing.T) {
+	removal := &pluginv1.RequestWatchlistRemoved{AccountId: alice.account, ProfileId: alice.profile, Title: dune}
+	fromWatchlist := &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune, Origin: "watchlist"}
+	t.Run("not ordered yet", func(t *testing.T) {
+		w := newWorld(t)
+		id := w.act(alice, fromWatchlist).GetDone().GetRecordIds()[0]
+		w.handle(w.event(removal))
+		w.shows(id, ended, "Cancelled")
+		w.pass(time.Hour)
+		if got := w.radarr.Writes(); len(got) != 0 {
+			t.Errorf("ordered a withdrawn request: %v", got)
+		}
+	})
+	t.Run("ordered", func(t *testing.T) {
+		w := newWorld(t)
+		id := w.act(alice, fromWatchlist).GetDone().GetRecordIds()[0]
+		w.deliver()
+		w.handle(w.event(removal))
+		w.shows(id, working, "Searching")
+	})
+	t.Run("asked for directly", func(t *testing.T) {
+		w := newWorld(t)
+		id := w.request(alice, dune, nil)
+		w.handle(w.event(removal))
+		w.shows(id, waiting, "Requested")
+	})
+	t.Run("someone else's", func(t *testing.T) {
+		w := newWorld(t)
+		id := w.act(bob, fromWatchlist).GetDone().GetRecordIds()[0]
+		w.handle(w.event(removal))
+		w.shows(id, waiting, "Requested")
+	})
+}
+
+func TestPersonRemovedWhileTheirOrderIsSent(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.radarr.Applied = func(string) bool {
+		w.host.mu.Lock()
+		defer w.host.mu.Unlock()
+		delete(w.host.records, id)
+		return true
+	}
+	w.deliver()
+	event := w.event(&pluginv1.RequestPersonRemoved{AccountId: alice.account})
+	if got := w.handle(event); !slices.Equal(got, []string{event.Id}) {
+		t.Errorf("handled = %v", got)
+	}
+	late := w.event(&pluginv1.RequestRecordRef{Id: id, Revision: 1})
+	if got := w.handle(late); !slices.Equal(got, []string{late.Id}) {
+		t.Error("a due event of a record that is gone keeps coming back")
+	}
+}
+
+func TestRequesterLosesAccessBeforeTheOrder(t *testing.T) {
+	w := newWorld(t)
+	w.host.grants[alice]["request"] = needsAsking
+	id := w.request(alice, dune, nil)
+	w.deliver()
+	w.do(boss, kindApprove, id)
+	w.radarr.Intercept = down // approved, but not started at Radarr
+	w.deliver()
+	w.radarr.Intercept = nil
+	w.shows(id, waiting, "Waiting for Radarr")
+
+	w = newWorld(t)
+	w.radarr.Put(arrtest.Movie{TMDBID: 438631, Title: "Dune", Profile: arrtest.ProfileHD, Release: start.AddDate(0, 0, 10)})
+	id = w.request(alice, dune, nil)
+	w.deliver()
+	w.shows(id, waiting, "Not released yet")
+	w.host.grants[alice]["request"] = 0
+	w.pass(12 * 24 * time.Hour)
+	w.shows(id, ended, "Stopped")
+	if got := w.radarr.Commands(); len(got) != 0 {
+		t.Errorf("searched for someone who may not request: %v", got)
+	}
+}
+
+func TestApprovalNeededByTheTimeItStarts(t *testing.T) {
+	w := newWorld(t)
+	w.radarr.Put(arrtest.Movie{TMDBID: 438631, Title: "Dune", Profile: arrtest.ProfileHD, Release: start.AddDate(0, 0, 10)})
+	id := w.request(alice, dune, nil)
+	w.deliver()
+	w.host.grants[alice]["request"] = needsAsking
+	w.pass(12 * 24 * time.Hour)
+	w.shows(id, waiting, "Waiting for approval")
+	if got := w.radarr.Commands(); len(got) != 0 {
+		t.Errorf("searched without approval: %v", got)
+	}
+	w.told("approvers submitted: “Dune” (2021) was requested and waits for approval.")
+	w.do(boss, kindApprove, id)
+	w.deliver()
+	w.shows(id, working, "Searching")
+}
+
+func TestRepeatedAndLateEvents(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	first := w.event(&pluginv1.RequestRecordRef{Id: id, Revision: 1})
+	same := w.event(&pluginv1.RequestRecordRef{Id: id, Revision: 1})
+	w.handle(first, same, first)
+	for range 3 {
+		w.handle(first)
+		w.handle(w.event(dune))
+	}
+	if a, b := w.radarr.Count(addMovie), len(w.radarr.Commands()); a != 1 || b != 1 {
+		t.Fatalf("%d adds and %d searches, want one each", a, b)
+	}
+	// An event about an earlier state of a finished request.
+	w.inLibrary(dune, movieFacts(1080))
+	revision := w.record(id).Revision
+	w.handle(first)
+	w.handle(w.event(dune))
+	if got := w.record(id).Revision; got != revision {
+		t.Errorf("late events wrote revision %d over %d", got, revision)
+	}
+}
+
+// Silo clears a due time that is still the old one when its event is
+// acknowledged. A plugin whose clock is behind must not lose the record so.
+func TestClockBehindTheDatabase(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.radarr.Applied = func(string) bool { return false } // leaves a change in flight
+	w.deliver()
+	w.radarr.Applied = nil
+	record := w.record(id)
+	if left := record.DueAt.AsTime().Sub(w.clock.now()); left < 2*time.Minute {
+		t.Fatalf("the unknown change is looked up after %s", left)
+	}
+	// Silo's clock is five minutes ahead and finds the record due.
+	due := micros(record.DueAt)
+	event := w.event(&pluginv1.RequestRecordRef{Id: id, Revision: record.Revision})
+	for _, handled := range w.handle(event) {
+		if handled == event.Id && micros(w.record(id).DueAt) == due {
+			t.Error("the event was acknowledged with the old due time, which strands the request")
+		}
+	}
+	w.pass(10 * time.Minute)
+	w.shows(id, working, "Searching")
+	if got := w.radarr.Count(addMovie); got != 1 {
+		t.Errorf("%d adds, want 1", got)
+	}
+}
+
+// Another process of the plugin may be at work on a record. A library change
+// must neither send the order twice nor write over the record.
+func TestLibraryChangeWhileAnOrderIsSent(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	other := New(func() Host { return w.host })
+	other.now = w.clock.now
+	other.settings.Store(&w.config)
+	seen := false
+	w.radarr.Intercept = func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && !seen {
+			seen = true
+			revision := w.record(id).Revision
+			if _, err := other.Handle(t.Context(), &pluginv1.HandleRequestEventsRequest{Events: []*pluginv1.RequestEvent{w.event(dune)}}); err != nil {
+				t.Error(err)
+			}
+			if got := w.record(id).Revision; got != revision {
+				t.Error("the other process wrote over a record that is being worked on")
+			}
+		}
+		return false
+	}
+	w.deliver()
+	w.shows(id, working, "Searching")
+	if got := w.radarr.Count(addMovie); got != 1 {
+		t.Errorf("%d adds, want 1", got)
+	}
+}
+
+func TestAnUnreadableRecordComesBack(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, dune, nil)
+	w.record(id).Data = []byte(`{"v":99}`)
+	good := w.request(bob, arcane, nil)
+	w.record(id).DueAt = timestamppb.New(w.clock.now())
+	w.deliver()
+	if w.record(id).DueAt == nil {
+		t.Error("a record of a newer plugin was given up")
+	}
+	w.shows(good, working, "Searching")
+}

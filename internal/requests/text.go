@@ -12,8 +12,9 @@ import (
 	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr"
 )
 
-// requested is what a new part shows until a service was asked.
-var requested = view{Phase: working, Label: "Requested"}
+// requested is what a new part shows until a service was asked. It waits, so
+// Silo checks the person's access once more when the order goes out.
+var requested = view{Phase: waiting, Label: "Requested"}
 
 // describe puts a service's answer into words. searches is whether the
 // settings search for what is added.

@@ -87,12 +87,12 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 	for _, season := range choice.seasons {
 		record.Seasons = append(record.Seasons, int32(season)) //nolint:gosec // readChoice bounds it
 	}
-	// Silo decides whether it needs approval. The guess only saves a try.
-	pending := needsApproval(req.GetViewer(), slices.Contains(versions, uhd))
-	records, problem, err := s.commitNew(ctx, host, data, record, pending, req.GetActToken())
-	if err == nil && problem.GetCode() == pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_APPROVAL {
-		records, problem, err = s.commitNew(ctx, host, data, record, true, req.GetActToken())
+	// Silo decides whether it needs approval. This guess only picks the words;
+	// Handle corrects them.
+	if err := data.render(record, needsApproval(req.GetViewer(), slices.Contains(versions, uhd))); err != nil {
+		return nil, err
 	}
+	records, problem, err := host.Commit(ctx, []*pluginv1.RequestRecordWrite{{Write: &pluginv1.RequestRecordWrite_Create{Create: record}}}, req.GetActToken())
 	if err != nil {
 		return nil, err
 	}
@@ -104,13 +104,6 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 		message = "Sent for approval."
 	}
 	return finished(records[0], message), nil
-}
-
-func (s *Server) commitNew(ctx context.Context, host Host, data *recordData, record *pluginv1.RequestRecord, pending bool, token string) ([]*pluginv1.RequestRecord, *pluginv1.RequestCommitProblem, error) {
-	if err := data.render(record, pending); err != nil {
-		return nil, nil, err
-	}
-	return host.Commit(ctx, []*pluginv1.RequestRecordWrite{{Write: &pluginv1.RequestRecordWrite_Create{Create: record}}}, token)
 }
 
 // change performs an action on a record.
@@ -133,7 +126,6 @@ func (s *Server) change(ctx context.Context, host Host, req *pluginv1.RequestAct
 		return stale(record.GetId()), nil
 	}
 
-	pending := false
 	message := ""
 	switch req.GetKind() {
 	case pluginv1.RequestActionKind_REQUEST_ACTION_KIND_APPROVE:
@@ -149,7 +141,6 @@ func (s *Server) change(ctx context.Context, host Host, req *pluginv1.RequestAct
 		message = "Cancelled."
 	case pluginv1.RequestActionKind_REQUEST_ACTION_KIND_RETRY:
 		data.again()
-		pending = record.GetApproval() == pendingApproval
 		message = "Trying again."
 	default:
 		return refuse("unsupported", "This plugin does not know that action."), nil
@@ -162,23 +153,18 @@ func (s *Server) change(ctx context.Context, host Host, req *pluginv1.RequestAct
 	if req.GetKind() == pluginv1.RequestActionKind_REQUEST_ACTION_KIND_CANCEL {
 		record.DueAt = nil
 	}
-	if err := data.render(record, pending); err != nil {
+	if err := data.render(record, false); err != nil {
 		return nil, err
 	}
 	written, problem, err := host.Commit(ctx, update(record), req.GetActToken())
-	if err == nil && problem.GetCode() == pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_APPROVAL && data.End == nil {
-		// Opened again, it has to be approved again.
-		if err := data.render(record, true); err != nil {
-			return nil, err
-		}
-		message = "Sent for approval."
-		written, problem, err = host.Commit(ctx, update(record), req.GetActToken())
-	}
 	if err != nil {
 		return nil, err
 	}
 	switch problem.GetCode() {
 	case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_UNSPECIFIED:
+		if written[0].GetApproval() == pendingApproval {
+			message = "Sent for approval." // opened again, it has to be approved again
+		}
 		return finished(written[0], message), nil
 	case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_PERMISSION:
 		if problem.GetPermission() != requestsystem.PermissionApprove {

@@ -37,6 +37,8 @@ type recordData struct {
 	// Attempt counts how often a person tried again. It keeps a notification
 	// about the new attempt apart from one about the last.
 	Attempt int `json:"attempt,omitempty"`
+	// Asked counts how often it went back to waiting for approval.
+	Asked int `json:"asked,omitempty"`
 	// Told are the keys of the notifications that were sent.
 	Told []string `json:"told,omitempty"`
 }
@@ -240,7 +242,7 @@ func (d *recordData) render(record *pluginv1.RequestRecord, pending bool) error 
 		if d.End.Kind == endCancelled && d.sent() {
 			record.Detail = kind + " keeps the title and may still download it."
 		}
-	case pending:
+	case pending && d.open():
 		record.Phase, record.Label, record.Detail, record.Reason = waiting, "Waiting for approval", "", ""
 	}
 	if !requestsystem.OpenPhase(record.Phase) {
