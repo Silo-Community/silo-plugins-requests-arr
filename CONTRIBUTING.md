@@ -1,4 +1,4 @@
-# Contributing to the Sonarr & Radarr Requests Plugin
+# Contributing to the Radarr and Sonarr request plugins
 
 The [Silo contribution guide](https://github.com/Silo-Server/.github/blob/main/CONTRIBUTING.md)
 covers project-wide coordination, focused changes, evidence, AI disclosure, and
@@ -14,7 +14,25 @@ invitation.
 Bug fixes do not require a new issue. Describe the problem and how you verified
 the fix in the pull request. Link an existing issue if one covers the bug.
 
+## Two plugins, one repository
+
+The root holds Sonarr & Radarr Requests (`silo.requests.arr`), and
+[`silo-requests`](silo-requests) holds Silo Requests (`silo.requests`). Both use
+`internal/arr` to talk to Radarr and Sonarr.
+
+- Keep `request_system.v1` out of the root `manifest.json`. A Silo server that
+  does not know a capability refuses the whole plugin, which would cut off
+  everyone who has the older one.
+- A change in `internal/arr` can reach both plugins. The older plugin's tests
+  have to pass unchanged unless the change is meant for it.
+- `internal/arr/arrtest` has fake Radarr and Sonarr servers. When you use
+  another call of theirs, check the call in their source before you add it to
+  the fakes.
+
 ## Release
+
+This section is about Sonarr & Radarr Requests. Silo Requests has
+[no releases yet](#releasing-silo-requests).
 
 Maintainers cut releases. Pushing a `v<semver>` tag runs
 [`release.yml`](.github/workflows/release.yml), which calls the shared
@@ -68,3 +86,21 @@ trusted root unless you follow GitHub's
 Verify before running a downloaded binary.
 `sha256sum plugin-linux-amd64` (on macOS, `shasum -a 256 plugin-darwin-arm64`)
 must also match the binary's line in `checksums.txt`.
+
+### Releasing Silo Requests
+
+Nothing publishes Silo Requests yet. The shared workflow reads `manifest.json`
+in the root, builds the root package and takes `v<semver>` tags, and all three
+belong to the older plugin. Before a first release:
+
+1. Give the shared `plugin-release.yml` an input for the plugin's directory. It
+   has to read the version from that directory's `manifest.json`, look for the
+   commit that raised it there, and build that package.
+2. Let it take tags with the directory in front, such as
+   `silo-requests/v0.1.0`, so that the two plugins' versions do not collide.
+   Such a release must not become the repository's latest one, which belongs to
+   the older plugin.
+3. Add a workflow here that runs for `silo-requests/v*` and passes the
+   directory. `release.yml` keeps its `v*` filter, which does not match a tag
+   with a slash.
+4. Add Silo Requests to the community catalog as a plugin of its own.

@@ -36,3 +36,8 @@ jobs:
         env:
           GOWORK: off
         run: go test ./...
+
+      - name: Build both plugins
+        env:
+          GOWORK: off
+        run: make build
