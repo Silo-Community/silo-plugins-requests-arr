@@ -143,8 +143,13 @@ function serverCard(server) {
   function tick(name, label, hint) {
     const control = el("input", { type: "checkbox", id: id(name), checked: Boolean(settings[name]) });
     controls[name] = control;
-    const words = el("span", {}, label);
-    if (hint) words.append(el("span", { className: "hint" }, hint));
+    const title = el("span", { id: id(name) + "-label" }, label);
+    const words = el("span", {}, title);
+    control.setAttribute("aria-labelledby", title.id);
+    if (hint) {
+      words.append(el("span", { className: "hint", id: id(name) + "-hint" }, hint));
+      control.setAttribute("aria-describedby", id(name) + "-hint");
+    }
     return el("label", { className: "tick" }, control, words);
   }
   function choose(name, options, value) {
@@ -274,35 +279,40 @@ function serverCard(server) {
     }
     details.hidden = false;
   }
-  const test = () => busy(connect, "Connecting…", async () => {
+  const test = (done) => busy(connect, "Connecting…", async () => {
     // What is chosen already survives another test.
     if (!details.hidden) { const { url, api_key, slot, ...rest } = values(); Object.assign(settings, rest); }
     const result = await call("/check", { slot: server.slot, url: controls.url.value, api_key: controls.api_key.value });
-    if (show(result)) { offer(result); say("Connected to " + result.server + ".", "good"); }
+    if (show(result)) { offer(result); say((done ? done + " " : "") + "Connected to " + result.server + ".", "good"); }
   });
-  connect.addEventListener("click", test);
+  connect.addEventListener("click", () => test());
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     if (details.hidden) { test(); return; } // Enter in the first two fields
     busy(save, "Saving…", async () => {
       const result = await call("/save", values());
-      if (show(result)) { draw(result); document.getElementById(id("title")).focus(); note(server.slot, "Saved."); }
+      if (show(result)) renew(result, "Saved.");
     });
   });
   remove.addEventListener("click", async () => {
     if (!await confirmRemoval("Remove " + server.name + "?")) { remove.focus(); return; }
     busy(remove, "Removing…", async () => {
       const result = await call("/remove", { slot: server.slot });
-      if (show(result)) { draw(result); document.getElementById(id("title")).focus(); note(server.slot, "Removed."); }
+      if (show(result)) renew(result, "Removed.");
     });
   });
 
   const card = el("section", {}, el("header", {},
     el("h2", { id: id("title"), tabIndex: -1 }, server.name),
     el("span", { className: "quiet" }, server.saved ? "Set up" : server.is_4k ? "Optional" : "Not set up")), form);
-  card.note = (text) => say(text, "good");
-  card.load = () => { if (server.saved) test(); };
-  card.dataset.slot = server.slot;
+  // Only this server is drawn again. The others can hold unsaved changes.
+  function renew(result, text) {
+    const next = serverCard(result.servers.find((s) => s.slot === server.slot));
+    card.replaceWith(next);
+    document.getElementById(id("title")).focus();
+    next.load(text);
+  }
+  card.load = (text) => { if (server.saved) test(text); else if (text) say(text, "good"); };
   return card;
 }
 
@@ -321,15 +331,11 @@ function confirmRemoval(title) {
 
 const list = document.getElementById("servers");
 const pageStatus = document.getElementById("page-status");
-const note = (slot, text) => list.querySelector(`[data-slot="${slot}"]`).note(text);
-function draw(result) {
-  list.replaceChildren(...result.servers.map(serverCard));
-}
 (async () => {
   const result = await call("/data");
   if (result.error) { pageStatus.textContent = result.error; pageStatus.className = "status bad"; return; }
   pageStatus.textContent = "";
-  draw(result);
+  list.replaceChildren(...result.servers.map(serverCard));
   for (const card of list.children) card.load();
 })();
 </script>

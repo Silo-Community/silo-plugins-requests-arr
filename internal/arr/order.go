@@ -405,7 +405,7 @@ func (p QualityProfileResource) Misfit(uhd bool) string {
 	case uhd && known && !has4K:
 		return "does not allow 4K"
 	case !uhd && has4K:
-		return "also allows 4K"
+		return "allows 4K"
 	}
 	return ""
 }

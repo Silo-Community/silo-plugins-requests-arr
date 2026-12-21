@@ -196,9 +196,9 @@ func TestSaveRefusesWhatWouldNotWork(t *testing.T) {
 		"wrong key":              {p.form("radarr", w.radarr.URL, map[string]any{"api_key": "x"}), "url", "Radarr does not accept the API key."},
 		"no profile":             {p.form("radarr", w.radarr.URL, map[string]any{"quality_profile_id": 0}), "quality_profile_id", "Choose a quality profile."},
 		"no folder":              {p.form("radarr", w.radarr.URL, map[string]any{"root_folder": "/elsewhere"}), "root_folder", "Choose a root folder."},
-		"Standard that gets 4K":  {p.form("radarr", w.radarr.URL, map[string]any{"quality_profile_id": arrtest.ProfileAny}), "quality_profile_id", "This profile also allows 4K. Choose one without 2160p, or people without 4K access could get 4K."},
+		"Standard that gets 4K":  {p.form("radarr", w.radarr.URL, map[string]any{"quality_profile_id": arrtest.ProfileAny}), "quality_profile_id", "This profile allows 4K. Choose one without 2160p, or people without 4K access could get 4K."},
 		"4K that cannot":         {p.form("radarr_4k", w.radarr4.URL, nil), "quality_profile_id", "This profile does not allow 4K."},
-		"anime profile":          {p.form("radarr", w.radarr.URL, map[string]any{"anime_enabled": true, "anime_quality_profile_id": arrtest.ProfileUHD}), "anime_quality_profile_id", "This profile also allows 4K. Choose one without 2160p, or people without 4K access could get 4K."},
+		"anime profile":          {p.form("radarr", w.radarr.URL, map[string]any{"anime_enabled": true, "anime_quality_profile_id": arrtest.ProfileUHD}), "anime_quality_profile_id", "This profile allows 4K. Choose one without 2160p, or people without 4K access could get 4K."},
 		"one server for both":    {p.form("radarr_4k", w.radarr.URL, map[string]any{"quality_profile_id": arrtest.ProfileUHD}), "url", "This is the Radarr server. 4K needs a server of its own."},
 		"unknown monitor choice": {p.form("sonarr", w.sonarr.URL, map[string]any{"monitor": "none"}), "monitor", "Choose one from the list."},
 	} {
