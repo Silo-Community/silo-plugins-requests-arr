@@ -70,8 +70,6 @@ administrator and nothing is sent.
   plugin.
 - It has one Standard and one 4K server for each of Radarr and Sonarr, and no
   routing rules by genre, language or person.
-- After you change the settings on a deployment with several Silo servers, the
-  other servers use the old ones until the plugin restarts there.
 
 ## Sonarr & Radarr Requests
 
