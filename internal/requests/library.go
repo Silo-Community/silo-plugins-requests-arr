@@ -85,7 +85,7 @@ func (s shelf) complete(p partKey, any bool) bool {
 
 // seasonDetails describe the seasons as Silo numbers them, for a download
 // service that numbers them differently. Only a series that is in the library
-// has them.
+// has them; for others there is what came with the request.
 func (s shelf) seasonDetails(seasons []int) []arr.SeasonDetail {
 	var out []arr.SeasonDetail
 	for _, season := range s.facts.GetSeasons() {

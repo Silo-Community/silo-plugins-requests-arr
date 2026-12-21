@@ -83,6 +83,9 @@ func TestCrashAtEveryPoint(t *testing.T) {
 		}, func(w *world) string { return w.request(alice, dune, nil) }},
 		"new series":              {func(*world) {}, func(w *world) string { return w.request(alice, arcane, nil) }},
 		"seasons of a new series": {func(*world) {}, func(w *world) string { return w.request(alice, arcane, nil, 1, 2) }},
+		"seasons of a new series matched by air date": {func(*world) {}, func(w *world) string {
+			return w.pick(alice, false, []string{standard}, "1", "2").GetDone().GetRecordIds()[0]
+		}},
 		"seasons of a series that is there": {existing, func(w *world) string {
 			return w.request(alice, arcane, nil, 1, 2, 3)
 		}},

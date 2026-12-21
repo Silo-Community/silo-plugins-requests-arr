@@ -1,6 +1,7 @@
 package requests
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -57,32 +58,38 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 	if invalid != nil && !req.GetPreview() {
 		return &pluginv1.RequestActionResponse{Result: &pluginv1.RequestActionResponse_Invalid{Invalid: &pluginv1.RequestInvalid{FieldErrors: invalid}}}, nil
 	}
-	there, err := s.alreadyThere(ctx, host, req, offered, choice.seasons)
-	if err != nil {
-		return nil, err
-	}
-	taken, err := requestedParts(ctx, host, title)
+	held, err := s.holdings(ctx, host, req, len(offered) == 1)
 	if err != nil {
 		return nil, err
 	}
 	// Nobody has to choose what there is no choice in.
 	if req.GetPreview() || req.GetInteractive() && len(offered) > 1 && !choice.versionsGiven {
-		form := createForm(req, offered, choice, there, taken)
+		form := createForm(req, offered, choice, held)
 		if form == nil {
-			return refuseTaken(title, offered, choice.seasons, there, taken), nil
+			return refuseTaken(title, offered, choice.seasons, held), nil
 		}
 		return &pluginv1.RequestActionResponse{Result: &pluginv1.RequestActionResponse_Form{Form: form}}, nil
 	}
 
-	versions := slices.DeleteFunc(slices.Clone(choice.versions), func(v string) bool { return there[v] })
+	versions := slices.DeleteFunc(slices.Clone(choice.versions), func(v string) bool { return held.has(v, choice.seasons) })
 	if len(versions) == 0 {
 		return refuse(requestsystem.RefusedAvailable, alreadyAvailable(title, choice.versions, choice.seasons)), nil
 	}
-	if message := conflict(title, versions, choice.seasons, taken); message != "" {
+	if message := conflict(title, versions, choice.seasons, held.taken); message != "" {
 		return refuse(requestsystem.RefusedRequested, message), nil
+	}
+	// The form does not offer these. A client that names seasons without one
+	// cannot know, and gets the others.
+	if there := held.seasonsThere(choice); choice.fromList && len(there) > 0 {
+		return refuse(requestsystem.RefusedAvailable, alreadyAvailable(title, choice.versions, there)+askForOthers), nil
 	}
 
 	data := newData(req.GetOrigin(), versions, choice.seasons)
+	for _, season := range req.GetTitleSeasons() {
+		if number := int(season.GetNumber()); slices.Contains(choice.seasons, number) {
+			data.learn(arr.SeasonDetail{Number: number, FirstAirDate: season.GetAirDate(), EpisodeCount: int(season.GetEpisodeCount())})
+		}
+	}
 	record := &pluginv1.RequestRecord{Title: title, DueAt: timestamppb.New(s.now())}
 	for _, season := range choice.seasons {
 		record.Seasons = append(record.Seasons, int32(season)) //nolint:gosec // readChoice bounds it
@@ -179,6 +186,7 @@ type choice struct {
 	versions      []string
 	versionsGiven bool
 	seasons       []int // none for the whole series
+	fromList      bool  // the seasons were picked in a form that lists them
 }
 
 // maxSeasons is what fits in a record's unique keys: one per season and version.
@@ -215,6 +223,14 @@ func readChoice(req *pluginv1.RequestActionRequest, offered []string) (choice, m
 				invalid[fieldSeasons] = problem
 			}
 			out.seasons = seasons
+			listed := listedSeasons(req)
+			out.fromList = len(listed) > 0
+			unknown := slices.IndexFunc(seasons, func(number int) bool {
+				return !slices.ContainsFunc(listed, func(s *pluginv1.RequestTitleSeason) bool { return int(s.GetNumber()) == number })
+			})
+			if out.fromList && unknown >= 0 {
+				invalid[fieldSeasons] = "This series has no " + seasonWords(seasons[unknown:unknown+1]) + "."
+			}
 		}
 		slices.Sort(out.seasons)
 		out.seasons = slices.Compact(out.seasons)
@@ -280,52 +296,128 @@ func parseSeasons(texts []string) (seasons []int, problem string) {
 	return seasons, ""
 }
 
-// alreadyThere returns the versions of what was asked for that this person
-// already has.
-func (s *Server) alreadyThere(ctx context.Context, host Host, req *pluginv1.RequestActionRequest, versions []string, seasons []int) (map[string]bool, error) {
-	viewer := req.GetViewer()
-	facts, err := host.LibraryFactsFor(ctx, viewer.GetAccountId(), viewer.GetProfileId(), []*pluginv1.RequestTitle{req.GetTitle()})
-	if err != nil {
-		return nil, err
+// listedSeasons are the seasons Silo knows of a series, the specials last, or
+// none when a form cannot list them.
+func listedSeasons(req *pluginv1.RequestActionRequest) []*pluginv1.RequestTitleSeason {
+	var out []*pluginv1.RequestTitleSeason
+	for _, season := range req.GetTitleSeasons() {
+		if season.GetNumber() >= 0 && !slices.ContainsFunc(out, func(s *pluginv1.RequestTitleSeason) bool { return s.GetNumber() == season.GetNumber() }) {
+			out = append(out, season)
+		}
 	}
-	if len(facts) != 1 {
-		return nil, errors.New("the library did not answer for the title")
+	if len(out) > requestsystem.MaxOptions {
+		return nil
 	}
-	if len(seasons) == 0 {
-		seasons = []int{arr.WholeTitle}
-	}
-	library := newShelf(facts[0], s.now())
-	out := map[string]bool{}
-	for _, version := range versions {
-		out[version] = !slices.ContainsFunc(seasons, func(season int) bool {
-			return !library.complete(partKey{req.GetTitle().GetMediaType(), version, season}, len(versions) == 1)
-		})
-	}
-	return out, nil
+	slices.SortFunc(out, func(a, b *pluginv1.RequestTitleSeason) int {
+		if (a.GetNumber() == 0) != (b.GetNumber() == 0) {
+			return cmp.Compare(b.GetNumber(), a.GetNumber())
+		}
+		return cmp.Compare(a.GetNumber(), b.GetNumber())
+	})
+	return out
 }
 
-// requestedParts returns the parts of a title that open requests ask for.
-func requestedParts(ctx context.Context, host Host, title *pluginv1.RequestTitle) (map[partKey]bool, error) {
+// holdings are what this person has of a title, and what anyone has asked for.
+type holdings struct {
+	mediaType string
+	library   shelf
+	anyFile   bool // there is one version, and every file counts for it
+	taken     map[partKey]bool
+}
+
+func (s *Server) holdings(ctx context.Context, host Host, req *pluginv1.RequestActionRequest, anyFile bool) (holdings, error) {
+	viewer, title := req.GetViewer(), req.GetTitle()
+	facts, err := host.LibraryFactsFor(ctx, viewer.GetAccountId(), viewer.GetProfileId(), []*pluginv1.RequestTitle{title})
+	if err != nil {
+		return holdings{}, err
+	}
+	if len(facts) != 1 {
+		return holdings{}, errors.New("the library did not answer for the title")
+	}
+	out := holdings{mediaType: title.GetMediaType(), library: newShelf(facts[0], s.now()), anyFile: anyFile, taken: map[partKey]bool{}}
 	records, err := host.FindRecordsByTitle(ctx, title, true)
 	if err != nil {
-		return nil, err
+		return holdings{}, err
 	}
-	out := map[partKey]bool{}
 	for _, record := range records {
 		data, err := decodeData(record)
 		if err != nil {
-			return nil, err
+			return holdings{}, err
 		}
 		for _, o := range data.Orders {
 			for _, p := range o.Parts {
 				if p.State == open {
-					out[partKey{title.GetMediaType(), o.Version, p.Season}] = true
+					out.taken[partKey{title.GetMediaType(), o.Version, p.Season}] = true
 				}
 			}
 		}
 	}
 	return out, nil
 }
+
+// has reports whether the library has all of these seasons in the version. No
+// seasons means the whole title.
+func (h holdings) has(version string, seasons []int) bool {
+	if len(seasons) == 0 {
+		seasons = []int{arr.WholeTitle}
+	}
+	return !slices.ContainsFunc(seasons, func(season int) bool {
+		return !h.library.complete(partKey{h.mediaType, version, season}, h.anyFile)
+	})
+}
+
+// seasonsThere returns the seasons of a choice that are there in every version
+// chosen.
+func (h holdings) seasonsThere(c choice) []int {
+	return slices.DeleteFunc(slices.Clone(c.seasons), func(season int) bool {
+		return slices.ContainsFunc(c.versions, func(v string) bool { return !h.has(v, []int{season}) })
+	})
+}
+
+const (
+	inLibrary   = "Already in your library"
+	isRequested = "Already requested"
+)
+
+// season says why a season cannot be asked for in these versions, or returns
+// "". A request in one of them is enough; the library has to have them all.
+func (h holdings) season(versions []string, number int) string {
+	if slices.ContainsFunc(versions, func(v string) bool {
+		return h.taken[partKey{h.mediaType, v, number}] || number > 0 && h.taken[partKey{h.mediaType, v, arr.WholeTitle}]
+	}) {
+		return isRequested
+	}
+	if len(versions) > 0 && !slices.ContainsFunc(versions, func(v string) bool { return !h.has(v, []int{number}) }) {
+		return inLibrary
+	}
+	return ""
+}
+
+// version says why nothing of a title can be asked for in a version, or
+// returns "". A list of the seasons decides, because a request for the whole
+// series leaves out the specials. Without one, seasons that are in the library
+// close nothing.
+func (h holdings) version(version string, listed []*pluginv1.RequestTitleSeason) string {
+	switch {
+	case len(listed) == 0 && h.taken[partKey{h.mediaType, version, arr.WholeTitle}]:
+		return isRequested
+	case h.mediaType == movie && h.has(version, nil):
+		return inLibrary
+	}
+	reason := ""
+	for _, season := range listed {
+		covered := h.season([]string{version}, int(season.GetNumber()))
+		if covered == "" {
+			return ""
+		}
+		if reason != isRequested {
+			reason = covered
+		}
+	}
+	return reason
+}
+
+const askForOthers = " Ask for the other seasons."
 
 // conflict says what of a choice is requested already, or returns "".
 func conflict(title *pluginv1.RequestTitle, versions []string, seasons []int, taken map[partKey]bool) string {
@@ -354,7 +446,7 @@ func conflict(title *pluginv1.RequestTitle, versions []string, seasons []int, ta
 			if len(overlap) == 1 && overlap[0] == 0 {
 				verb = " are"
 			}
-			return strings.ToUpper(words[:1]) + words[1:] + " of " + quoted(title) + verb + " already requested" + in + ". Ask for the other seasons by number."
+			return strings.ToUpper(words[:1]) + words[1:] + " of " + quoted(title) + verb + " already requested" + in + "." + askForOthers
 		}
 	}
 	return ""
@@ -380,36 +472,26 @@ func isAre(seasons []int) string {
 }
 
 // refuseTaken answers a preview when nothing is left to ask for.
-func refuseTaken(title *pluginv1.RequestTitle, offered []string, seasons []int, there map[string]bool, taken map[partKey]bool) *pluginv1.RequestActionResponse {
-	missing := slices.DeleteFunc(slices.Clone(offered), func(v string) bool { return there[v] })
-	if message := conflict(title, missing, seasons, taken); message != "" {
-		return refuse(requestsystem.RefusedRequested, message)
+func refuseTaken(title *pluginv1.RequestTitle, offered []string, seasons []int, held holdings) *pluginv1.RequestActionResponse {
+	missing := slices.DeleteFunc(slices.Clone(offered), func(v string) bool { return held.has(v, seasons) })
+	if message := conflict(title, missing, seasons, held.taken); message != "" {
+		return refuse(requestsystem.RefusedRequested, strings.TrimSuffix(message, askForOthers))
 	}
 	return refuse(requestsystem.RefusedAvailable, alreadyAvailable(title, []string{standard}, seasons))
 }
 
 // createForm asks for the version and the seasons. It returns nil when every
 // version is there or requested already.
-func createForm(req *pluginv1.RequestActionRequest, offered []string, chosen choice, there map[string]bool, taken map[partKey]bool) *pluginv1.RequestForm {
-	title := req.GetTitle()
+func createForm(req *pluginv1.RequestActionRequest, offered []string, chosen choice, held holdings) *pluginv1.RequestForm {
+	title, listed := req.GetTitle(), listedSeasons(req)
 	form := &pluginv1.RequestForm{Title: clip("Request "+quoted(title), requestsystem.MaxLabelRunes), SubmitLabel: "Request"}
-	// Seasons can still change in the form, so only a movie is settled here.
-	settled := func(version string) string {
-		switch {
-		case there[version] && title.GetMediaType() == movie:
-			return "Already in your library"
-		case taken[partKey{title.GetMediaType(), version, arr.WholeTitle}]:
-			return "Already requested"
-		}
-		return ""
-	}
 	var free []string
 	var options []*pluginv1.RequestFieldOption
 	for _, version := range offered {
 		if version == uhd && !holds(req.GetViewer(), requestsystem.Permission4K) {
 			continue
 		}
-		option := &pluginv1.RequestFieldOption{Value: version, Label: versionName(version), DisabledReason: settled(version)}
+		option := &pluginv1.RequestFieldOption{Value: version, Label: versionName(version), DisabledReason: held.version(version, listed)}
 		if version == uhd {
 			option.Permission = requestsystem.Permission4K
 		}
@@ -421,30 +503,81 @@ func createForm(req *pluginv1.RequestActionRequest, offered []string, chosen cho
 	if len(free) == 0 {
 		return nil
 	}
+	selected := free[:1]
+	if chosen.versionsGiven {
+		selected = slices.DeleteFunc(slices.Clone(chosen.versions), func(v string) bool { return !slices.Contains(free, v) })
+	}
 	if len(offered) > 1 {
-		selected := free[:1]
-		if chosen.versionsGiven {
-			selected = slices.DeleteFunc(slices.Clone(chosen.versions), func(v string) bool { return !slices.Contains(free, v) })
-		}
 		form.Fields = append(form.Fields, &pluginv1.RequestField{
 			Id: fieldVersions, Type: "multiselect", Label: "Version", Required: true, Options: options, DefaultValue: listValue(selected),
+			// Another version can have other seasons left to ask for.
+			Reloads: len(options) > 1 && slices.ContainsFunc(listed, func(s *pluginv1.RequestTitleSeason) bool {
+				number := int(s.GetNumber())
+				return held.season([]string{standard}, number) != held.season([]string{uhd}, number)
+			}),
 		})
 	}
-	if title.GetMediaType() == series {
-		field := &pluginv1.RequestField{
-			Id: fieldSeasons, Type: "text", Label: "Seasons",
-			Help: "Leave empty for the whole series, or enter numbers such as 1, 3-5. The specials are season 0.",
-		}
-		if len(chosen.seasons) > 0 {
-			numbers := make([]string, len(chosen.seasons))
-			for i, n := range chosen.seasons {
-				numbers[i] = strconv.Itoa(n)
-			}
-			field.DefaultValue = structpb.NewStringValue(strings.Join(numbers, ", "))
-		}
-		form.Fields = append(form.Fields, field)
+	if title.GetMediaType() != series {
+		return form
 	}
+	field, none := seasonText(chosen.seasons), "Leave empty for the whole series. "
+	if len(listed) > 0 {
+		field, none = seasonPicker(listed, selected, chosen.seasons, held), "Choose none for the whole series without the specials."
+	}
+	// An app that names seasons itself sends them along with the form, and
+	// leaves out an empty field. The answer would be those seasons and not the
+	// whole series, so the field cannot be emptied.
+	field.Required = len(req.GetSeasons()) > 0
+	if !field.Required {
+		field.Help = none + field.Help
+	}
+	form.Fields = append(form.Fields, field)
 	return form
+}
+
+func seasonText(chosen []int) *pluginv1.RequestField {
+	field := &pluginv1.RequestField{
+		Id: fieldSeasons, Type: "text", Label: "Seasons",
+		Help: "Enter numbers such as 1, 3-5. The specials are season 0.",
+	}
+	if len(chosen) > 0 {
+		field.DefaultValue = structpb.NewStringValue(strings.Join(numbers(chosen), ", "))
+	}
+	return field
+}
+
+// seasonPicker lists the seasons of a series and marks those that the versions
+// have no use for.
+func seasonPicker(listed []*pluginv1.RequestTitleSeason, versions []string, chosen []int, held holdings) *pluginv1.RequestField {
+	field := &pluginv1.RequestField{Id: fieldSeasons, Type: "multiselect", Label: "Seasons"}
+	var preselected []string
+	for _, season := range listed {
+		number := int(season.GetNumber())
+		label := fmt.Sprintf("Season %d", number)
+		if number == 0 {
+			label = "Specials"
+		}
+		if count := season.GetEpisodeCount(); count > 0 {
+			label += fmt.Sprintf(" (%d %s)", count, plural(int(count), "episode", "episodes"))
+		}
+		option := &pluginv1.RequestFieldOption{Value: strconv.Itoa(number), Label: label, DisabledReason: held.season(versions, number)}
+		field.Options = append(field.Options, option)
+		if option.DisabledReason == "" && slices.Contains(chosen, number) {
+			preselected = append(preselected, option.Value)
+		}
+	}
+	if len(preselected) > 0 {
+		field.DefaultValue = listValue(preselected)
+	}
+	return field
+}
+
+func numbers(seasons []int) []string {
+	out := make([]string, len(seasons))
+	for i, n := range seasons {
+		out[i] = strconv.Itoa(n)
+	}
+	return out
 }
 
 func declineForm(title *pluginv1.RequestTitle) *pluginv1.RequestForm {

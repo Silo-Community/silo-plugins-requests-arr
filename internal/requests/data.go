@@ -34,6 +34,9 @@ type recordData struct {
 	Origin  string   `json:"origin,omitempty"`
 	Orders  []*order `json:"orders"`
 	End     *ending  `json:"end,omitempty"`
+	// Seasons describe the requested seasons as Silo numbers them, for a Sonarr
+	// that numbers them differently.
+	Seasons []arr.SeasonDetail `json:"seasons,omitempty"`
 	// Attempt counts how often a person tried again. It keeps a notification
 	// about the new attempt apart from one about the last.
 	Attempt int `json:"attempt,omitempty"`
@@ -149,6 +152,19 @@ func decodeData(record *pluginv1.RequestRecord) (*recordData, error) {
 
 func (o *order) open() bool {
 	return slices.ContainsFunc(o.Parts, func(p *part) bool { return p.State == open })
+}
+
+// learn keeps what Silo knows of a requested season. The library can list only
+// the first episodes of a season for a while, so the longer list stays.
+func (d *recordData) learn(season arr.SeasonDetail) {
+	i := slices.IndexFunc(d.Seasons, func(s arr.SeasonDetail) bool { return s.Number == season.Number })
+	switch {
+	case season.FirstAirDate == "":
+	case i < 0:
+		d.Seasons = append(d.Seasons, season)
+	case season.EpisodeCount >= d.Seasons[i].EpisodeCount:
+		d.Seasons[i] = season
+	}
 }
 
 // sent reports whether the service may know about the order.

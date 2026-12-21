@@ -366,7 +366,10 @@ func (j *job) request(o *order, wanted []*part) arr.Order {
 			out.Seasons = append(out.Seasons, p.Season)
 		}
 	}
-	out.SeasonDetails = j.library.seasonDetails(out.Seasons)
+	for _, season := range j.library.seasonDetails(out.Seasons) {
+		j.data.learn(season)
+	}
+	out.SeasonDetails = j.data.Seasons
 	return out
 }
 

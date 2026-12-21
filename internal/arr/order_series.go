@@ -119,7 +119,9 @@ func (c *OrderClient) addSeries(ctx context.Context, o Order, note *OrderNote) (
 	if err := c.checkProfile(ctx, *in.QualityProfileID, o.UHD, false); err != nil {
 		return nil, err
 	}
-	if len(o.Seasons) > 0 && !slices.ContainsFunc(found.Seasons, func(s seasonResource) bool { return slices.Contains(o.Seasons, s.SeasonNumber) }) {
+	// Seasons with an air date are found once Sonarr lists the episodes, under
+	// whatever number it has for them.
+	if len(o.Seasons) > 0 && !datedSeasons(o.Request) && !slices.ContainsFunc(found.Seasons, func(s seasonResource) bool { return slices.Contains(o.Seasons, s.SeasonNumber) }) {
 		return nil, &BlockedError{Reason: "Sonarr does not list any of the requested seasons yet."}
 	}
 	payload := found.seriesResource

@@ -16,6 +16,11 @@ decides who may ask, how often, who gets 4K and whose requests need approval.
 - **Versions.** Standard, and 4K when a 4K server is set up. One request can ask
   for both, and each is followed on its own. Someone who does not choose gets
   Standard.
+- **Seasons.** The form lists the seasons Silo knows and marks those that are in
+  the library or requested already. Choosing none asks for the whole series
+  without the specials. If Silo does not know the seasons, the form asks for
+  their numbers. A season that Sonarr numbers differently is found by its first
+  air date and number of episodes, or by its number when no date matches.
 - **Status.** A request says what it is doing: waiting for approval, searching,
   downloading with progress, not released yet, available. A request for seasons
   shows each season.
@@ -65,10 +70,6 @@ administrator and nothing is sent.
   plugin.
 - It has one Standard and one 4K server for each of Radarr and Sonarr, and no
   routing rules by genre, language or person.
-- Silo does not tell the plugin which seasons a series has, so its form asks for
-  season numbers.
-- A season that Sonarr numbers differently is matched by air date only when the
-  series is in the library already. Otherwise it goes by its number.
 - After you change the settings on a deployment with several Silo servers, the
   other servers use the old ones until the plugin restarts there.
 

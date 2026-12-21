@@ -139,7 +139,7 @@ func TestATitleIsRequestedOnce(t *testing.T) {
 
 	w.request(alice, arcane, nil, 1)
 	w.request(bob, arcane, nil, 2)
-	if got := refusal(w, boss, arcane, nil, 2, 3); got != "Season 2 of “Arcane” (2021) is already requested. Ask for the other seasons by number." {
+	if got := refusal(w, boss, arcane, nil, 2, 3); got != "Season 2 of “Arcane” (2021) is already requested. Ask for the other seasons." {
 		t.Errorf("overlapping seasons: %q", got)
 	}
 	if got := refusal(w, boss, arcane, nil); !strings.HasPrefix(got, "Seasons 1 and 2 of “Arcane” (2021) are already requested.") {
