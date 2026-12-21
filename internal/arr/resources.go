@@ -17,8 +17,19 @@ type RootFolderResource struct {
 }
 
 type QualityProfileResource struct {
-	ID   int    `json:"id"`
-	Name string `json:"name"`
+	ID    int           `json:"id"`
+	Name  string        `json:"name"`
+	Items []qualityItem `json:"items"`
+}
+
+// qualityItem is one quality of a profile, or a group of them.
+type qualityItem struct {
+	Allowed bool          `json:"allowed"`
+	Items   []qualityItem `json:"items"`
+	Quality struct {
+		// Resolution is 0 for a quality without one, such as DVD.
+		Resolution int `json:"resolution"`
+	} `json:"quality"`
 }
 
 type TagResource struct {
