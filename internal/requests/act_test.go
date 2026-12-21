@@ -1,12 +1,16 @@
 package requests
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/requestsystem"
+
+	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr/arrtest"
 )
 
 func create(title *pluginv1.RequestTitle, seasons ...int32) *pluginv1.RequestActionRequest {
@@ -257,6 +261,54 @@ func TestCancel(t *testing.T) {
 	}
 	if w.radarr.Movie(438631) == nil {
 		t.Error("cancelling removed the title from Radarr")
+	}
+}
+
+// What did not arrive ends with the request, and what did stays available.
+func TestPartsEndWithTheRequest(t *testing.T) {
+	both := []string{standard, uhd}
+	for name, test := range map[string]struct {
+		end  func(w *world) string
+		want []string
+	}{
+		"declined": {func(w *world) string {
+			w.host.grants[alice]["request"] = needsAsking
+			id := w.request(alice, dune, both)
+			w.do(boss, kindDecline, id, fieldReason, "Too long.")
+			return id
+		}, []string{"Standard: ENDED Declined 0/0", "4K: ENDED Declined 0/0"}},
+		"withdrawn while it waits": {func(w *world) string {
+			w.host.grants[alice]["request"] = needsAsking
+			id := w.request(alice, dune, nil)
+			w.do(alice, kindCancel, id)
+			return id
+		}, []string{"Standard: ENDED Cancelled 0/0"}},
+		"cancelled with one version there and one on its way": {func(w *world) string {
+			id := w.request(alice, dune, both)
+			w.deliver()
+			w.radarr4.SetQueue(arrtest.Download{ID: "a", EntryID: 101, Status: "downloading", State: "downloading", Size: 1000, Left: 400})
+			w.pass(time.Minute)
+			w.inLibrary(dune, movieFacts(1080))
+			if part := w.record(id).Parts[1]; part.Phase != working || part.Done != 600 {
+				t.Fatalf("the 4K part = %v, want a download", part)
+			}
+			w.do(alice, kindCancel, id)
+			return id
+		}, []string{"Standard: DONE Available 0/0", "4K: ENDED Cancelled 0/0"}},
+	} {
+		w := newWorld(t)
+		id := test.end(w)
+		for _, when := range []string{"at once", "later"} {
+			var got []string
+			for _, p := range w.record(id).Parts {
+				phase := strings.TrimPrefix(p.Phase.String(), "REQUEST_PHASE_")
+				got = append(got, fmt.Sprintf("%s: %s %s %d/%d", p.Label, phase, p.Detail, p.Done, p.Total))
+			}
+			if !slices.Equal(got, test.want) {
+				t.Errorf("%s, %s: parts = %q, want %q", name, when, got, test.want)
+			}
+			w.pass(time.Hour)
+		}
 	}
 }
 

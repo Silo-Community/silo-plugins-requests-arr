@@ -232,7 +232,11 @@ func (d *recordData) render(record *pluginv1.RequestRecord, pending bool) error 
 		}
 		for _, p := range o.Parts {
 			shown := p.View
-			if pending && p.State == open {
+			switch {
+			case p.State != open:
+			case d.End != nil: // what did not arrive ends with the request
+				shown = view{Phase: ended, Label: d.End.label(kind)}
+			case pending:
 				shown = view{Phase: waiting, Label: "Waiting for approval"}
 			}
 			record.Parts = append(record.Parts, &pluginv1.RequestPart{
