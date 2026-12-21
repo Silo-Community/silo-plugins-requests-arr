@@ -781,7 +781,7 @@ const (
 	sendCommand = "POST /api/v3/command"
 )
 
-func answer(status int, body string) func(http.ResponseWriter, *http.Request) bool {
+func replies(status int, body string) func(http.ResponseWriter, *http.Request) bool {
 	return func(w http.ResponseWriter, _ *http.Request) bool {
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))

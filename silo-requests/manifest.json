@@ -1,0 +1,119 @@
+{
+  "plugin_id": "silo.requests",
+  "version": "0.1.0",
+  "checksum": "__CHECKSUM__",
+  "silo_api_version": "v1",
+  "presentation": {
+    "display_name": "Silo Requests",
+    "summary": "Take movie and series requests and get them with Radarr and Sonarr.",
+    "description_markdown": "A complete request system. People ask for movies, series or single seasons in Standard or 4K; requests are approved or declined in Silo, ordered from Radarr and Sonarr, and followed until the title is in the library.",
+    "setup_markdown": "Install the plugin and choose Silo Requests as the request system in Silo's request settings. Then open **Requests: servers** in the admin menu and add Radarr, Sonarr or both. Add a 4K server of its own for each to offer 4K.",
+    "homepage_url": "https://github.com/Silo-Community/silo-plugins-requests-arr",
+    "source_url": "https://github.com/Silo-Community/silo-plugins-requests-arr",
+    "support_url": "https://github.com/Silo-Community/silo-plugins-requests-arr/issues",
+    "changelog_url": "https://github.com/Silo-Community/silo-plugins-requests-arr/releases",
+    "publisher_name": "Silo Community",
+    "publisher_url": "https://github.com/Silo-Community",
+    "license_spdx": "AGPL-3.0-only"
+  },
+  "supported_platforms": [
+    {
+      "os": "linux",
+      "arch": "amd64"
+    },
+    {
+      "os": "linux",
+      "arch": "arm64"
+    },
+    {
+      "os": "darwin",
+      "arch": "arm64"
+    },
+    {
+      "os": "freebsd",
+      "arch": "amd64"
+    },
+    {
+      "os": "freebsd",
+      "arch": "arm64"
+    }
+  ],
+  "capabilities": [
+    {
+      "type": "request_system.v1",
+      "id": "requests",
+      "display_name": "Silo Requests",
+      "description": "Runs requests with Radarr and Sonarr.",
+      "request_system": {
+        "revision": 1
+      }
+    },
+    {
+      "type": "http_routes.v1",
+      "id": "settings",
+      "display_name": "Settings page",
+      "description": "Sets up the Radarr and Sonarr servers."
+    }
+  ],
+  "global_config_schema": [
+    {
+      "key": "radarr",
+      "title": "Radarr",
+      "description": "Where movies are ordered. Use the plugin's own settings page to change it.",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"writeOnly\":true},\"root_folder\":{\"type\":\"string\"},\"quality_profile_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"search_on_add\":{\"type\":\"boolean\"},\"monitor_movies\":{\"type\":\"boolean\"},\"minimum_availability\":{\"type\":\"string\"},\"monitor\":{\"type\":\"string\"},\"series_type\":{\"type\":\"string\"},\"season_folder\":{\"type\":\"boolean\"},\"metadata_language\":{\"type\":\"integer\"},\"anime_enabled\":{\"type\":\"boolean\"},\"anime_root_folder\":{\"type\":\"string\"},\"anime_quality_profile_id\":{\"type\":\"integer\"},\"anime_tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"additionalProperties\":false}"
+    },
+    {
+      "key": "radarr_4k",
+      "title": "4K Radarr",
+      "description": "Where 4K movies are ordered. Use the plugin's own settings page to change it.",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"writeOnly\":true},\"root_folder\":{\"type\":\"string\"},\"quality_profile_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"search_on_add\":{\"type\":\"boolean\"},\"monitor_movies\":{\"type\":\"boolean\"},\"minimum_availability\":{\"type\":\"string\"},\"monitor\":{\"type\":\"string\"},\"series_type\":{\"type\":\"string\"},\"season_folder\":{\"type\":\"boolean\"},\"metadata_language\":{\"type\":\"integer\"},\"anime_enabled\":{\"type\":\"boolean\"},\"anime_root_folder\":{\"type\":\"string\"},\"anime_quality_profile_id\":{\"type\":\"integer\"},\"anime_tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"additionalProperties\":false}"
+    },
+    {
+      "key": "sonarr",
+      "title": "Sonarr",
+      "description": "Where series are ordered. Use the plugin's own settings page to change it.",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"writeOnly\":true},\"root_folder\":{\"type\":\"string\"},\"quality_profile_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"search_on_add\":{\"type\":\"boolean\"},\"monitor_movies\":{\"type\":\"boolean\"},\"minimum_availability\":{\"type\":\"string\"},\"monitor\":{\"type\":\"string\"},\"series_type\":{\"type\":\"string\"},\"season_folder\":{\"type\":\"boolean\"},\"metadata_language\":{\"type\":\"integer\"},\"anime_enabled\":{\"type\":\"boolean\"},\"anime_root_folder\":{\"type\":\"string\"},\"anime_quality_profile_id\":{\"type\":\"integer\"},\"anime_tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"additionalProperties\":false}"
+    },
+    {
+      "key": "sonarr_4k",
+      "title": "4K Sonarr",
+      "description": "Where 4K series are ordered. Use the plugin's own settings page to change it.",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"writeOnly\":true},\"root_folder\":{\"type\":\"string\"},\"quality_profile_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"search_on_add\":{\"type\":\"boolean\"},\"monitor_movies\":{\"type\":\"boolean\"},\"minimum_availability\":{\"type\":\"string\"},\"monitor\":{\"type\":\"string\"},\"series_type\":{\"type\":\"string\"},\"season_folder\":{\"type\":\"boolean\"},\"metadata_language\":{\"type\":\"integer\"},\"anime_enabled\":{\"type\":\"boolean\"},\"anime_root_folder\":{\"type\":\"string\"},\"anime_quality_profile_id\":{\"type\":\"integer\"},\"anime_tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"additionalProperties\":false}"
+    }
+  ],
+  "http_routes": [
+    {
+      "id": "settings",
+      "method": "GET",
+      "path": "/settings",
+      "access": "admin",
+      "navigable": true,
+      "navigation_label": "Requests: servers",
+      "navigation_kind": "admin"
+    },
+    {
+      "id": "settings-data",
+      "method": "GET",
+      "path": "/settings/data",
+      "access": "admin"
+    },
+    {
+      "id": "settings-check",
+      "method": "POST",
+      "path": "/settings/check",
+      "access": "admin"
+    },
+    {
+      "id": "settings-save",
+      "method": "POST",
+      "path": "/settings/save",
+      "access": "admin"
+    },
+    {
+      "id": "settings-remove",
+      "method": "POST",
+      "path": "/settings/remove",
+      "access": "admin"
+    }
+  ]
+}

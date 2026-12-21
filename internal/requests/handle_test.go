@@ -242,17 +242,17 @@ func TestOnlyOneSeasonIsDeleted(t *testing.T) {
 func TestOutageIsNoDeletion(t *testing.T) {
 	for name, intercept := range map[string]func(http.ResponseWriter, *http.Request) bool{
 		"no connection": down,
-		"gateway error": answer(502, "bad gateway"),
-		"key rejected":  answer(401, ""),
-		"not found":     answer(404, ""),
-		"login page":    answer(200, "<html>sign in</html>"),
-		"empty answer":  answer(200, ""),
-		"null":          answer(200, "null"),
+		"gateway error": replies(502, "bad gateway"),
+		"key rejected":  replies(401, ""),
+		"not found":     replies(404, ""),
+		"login page":    replies(200, "<html>sign in</html>"),
+		"empty answer":  replies(200, ""),
+		"null":          replies(200, "null"),
 		"redirect to SSO": func(w http.ResponseWriter, r *http.Request) bool {
 			http.Redirect(w, r, "/login", http.StatusFound)
 			return true
 		},
-		"starting service": answer(503, `{"message":"Radarr is starting up"}`),
+		"starting service": replies(503, `{"message":"Radarr is starting up"}`),
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newWorld(t)

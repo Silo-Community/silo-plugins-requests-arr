@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en" data-theme="{{theme}}">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-{{nonce}}'; style-src 'nonce-{{nonce}}'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="{{theme}}">
+<title>Requests: servers</title>
+<style nonce="{{nonce}}">
+:root {
+  color-scheme: dark;
+  --page: #101114; --card: #191b20; --line: #6f7583; --rule: #2c2f37; --text: #eceef2; --quiet: #aab0bd;
+  --accent: #8ab4ff; --on-accent: #0b1526; --bad: #ff9d94; --good: #84d9a0;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --page: #f5f6f8; --card: #ffffff; --line: #6f7583; --rule: #dcdfe5; --text: #17191e; --quiet: #535a68;
+  --accent: #1a56c4; --on-accent: #ffffff; --bad: #b3261e; --good: #1d6b38;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text); font: 1rem/1.5 system-ui, sans-serif; accent-color: var(--accent); }
+main { max-width: 44rem; margin-inline: auto; padding: 1.5rem 1rem 4rem; }
+h1 { font-size: 1.5rem; margin: 0 0 .5rem; text-wrap: balance; }
+h2 { font-size: 1.125rem; margin: 0; }
+p { margin: 0 0 1rem; }
+.quiet, .hint { color: var(--quiet); }
+.hint { font-size: .875rem; margin: .25rem 0 0; }
+section { background: var(--card); border: 1px solid var(--rule); border-radius: .75rem; margin-block-start: 1.25rem; padding: 1.25rem 1rem; }
+header { display: flex; flex-wrap: wrap; gap: .25rem 1rem; justify-content: space-between; align-items: baseline; margin-block-end: 1rem; }
+.field { margin-block-end: 1.25rem; }
+.field > label, legend { display: block; font-weight: 600; margin-block-end: .25rem; padding: 0; }
+input:not([type="checkbox"]), select {
+  width: 100%; min-height: 3rem; padding: .625rem .75rem; font: inherit; font-size: max(1rem, 1em);
+  color: inherit; background: var(--page); border: 1px solid var(--line); border-radius: .5rem;
+}
+[aria-invalid="true"] { border-color: var(--bad) !important; border-width: 2px !important; }
+fieldset { border: 0; margin: 0 0 1.25rem; padding: 0; min-width: 0; }
+.tick { display: flex; gap: .75rem; align-items: flex-start; min-height: 3rem; padding-block: .625rem; cursor: pointer; }
+.tick input { width: 1.25rem; height: 1.25rem; margin: .125rem 0 0; flex: none; }
+.tick .hint { display: block; }
+.tags { display: flex; flex-wrap: wrap; gap: 0 1.25rem; }
+button {
+  min-height: 3rem; padding: .5rem 1.25rem; font: inherit; font-weight: 600; cursor: pointer;
+  color: var(--text); background: transparent; border: 1px solid var(--line); border-radius: .5rem;
+}
+button.main { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
+button.danger { color: var(--bad); }
+button[aria-disabled="true"] { opacity: .6; cursor: progress; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.row { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; }
+.error { color: var(--bad); font-size: .9375rem; margin: .375rem 0 0; overflow-wrap: anywhere; }
+.error::before { content: "Error: "; font-weight: 600; }
+.status { margin: .75rem 0 0; overflow-wrap: anywhere; }
+.status:empty { display: none; }
+.status.good { color: var(--good); }
+.status.bad { color: var(--bad); }
+.nested { border-inline-start: 3px solid var(--rule); padding-inline-start: 1rem; }
+dialog { max-width: min(28rem, calc(100vw - 2rem)); color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: .75rem; padding: 1.25rem; }
+dialog::backdrop { background: rgb(0 0 0 / .6); }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Radarr and Sonarr servers</h1>
+  <p class="quiet">Movies go to Radarr and series to Sonarr. Add a 4K server to let people ask for 4K as well.</p>
+  <noscript><p>This page needs JavaScript.</p></noscript>
+  <p id="page-status" role="status" class="status">Loading…</p>
+  <div id="servers"></div>
+</main>
+<dialog id="confirm" aria-labelledby="confirm-title">
+  <h2 id="confirm-title"></h2>
+  <p>Requests for it wait until a server is set up again. The server itself is not changed.</p>
+  <div class="row">
+    <button type="button" class="danger" id="confirm-yes">Remove</button>
+    <button type="button" id="confirm-no">Keep it</button>
+  </div>
+</dialog>
+<script nonce="{{nonce}}">
+"use strict";
+// Everything a server or a person named is put on the page as text, never as HTML.
+const el = (tag, props = {}, ...children) => {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(props)) {
+    if (name in node && name !== "list") node[name] = value; else node.setAttribute(name, value);
+  }
+  node.append(...children);
+  return node;
+};
+
+// The page's address ends in /settings, with or without a slash or a query.
+const base = location.pathname.replace(/\/+$/, "");
+async function call(path, body) {
+  let response;
+  try {
+    response = await fetch(base + path, body && {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+  } catch {
+    return { error: "Silo is not answering. Try again." };
+  }
+  if (response.status === 401 || response.status === 403) {
+    return { error: "Your sign-in has run out. Open this page from Silo again." };
+  }
+  try {
+    return await response.json();
+  } catch {
+    return { error: "Silo could not reach the plugin. Try again." };
+  }
+}
+
+const monitors = [
+  ["all", "All episodes"], ["future", "Future episodes"], ["recent", "Recent episodes (last 90 days and future)"],
+  ["lastSeason", "Last season"], ["firstSeason", "First season"], ["pilot", "Pilot episode"],
+];
+
+function serverCard(server) {
+  const id = (name) => server.slot + "-" + name;
+  const settings = server.settings;
+  const service = server.kind === "radarr" ? "Radarr" : "Sonarr";
+  const controls = {};
+  const status = el("p", { className: "status", role: "status" });
+  const say = (text, kind = "") => { status.textContent = text; status.className = "status " + kind; };
+
+  // One control with its label, hint and error.
+  function field(name, label, control, hint) {
+    control.id = id(name);
+    controls[name] = control;
+    const error = el("p", { className: "error", id: id(name) + "-error", hidden: true });
+    const described = [error.id];
+    const box = el("div", { className: "field" }, el("label", { htmlFor: control.id }, label), control);
+    if (hint) {
+      box.append(el("p", { className: "hint", id: id(name) + "-hint" }, hint));
+      described.unshift(id(name) + "-hint");
+    }
+    box.append(error);
+    control.setAttribute("aria-describedby", described.join(" "));
+    const clear = () => { error.hidden = true; control.removeAttribute("aria-invalid"); };
+    control.addEventListener("input", clear);
+    control.addEventListener("change", clear);
+    return box;
+  }
+  function tick(name, label, hint) {
+    const control = el("input", { type: "checkbox", id: id(name), checked: Boolean(settings[name]) });
+    controls[name] = control;
+    const words = el("span", {}, label);
+    if (hint) words.append(el("span", { className: "hint" }, hint));
+    return el("label", { className: "tick" }, control, words);
+  }
+  function choose(name, options, value) {
+    const control = el("select");
+    fill(control, options, value);
+    return control;
+  }
+  function fill(control, options, value) {
+    control.replaceChildren(...options.map((o) => {
+      const text = o.problem ? o.label + " (" + o.problem + ")" : o.label;
+      return el("option", { value: String(o.value), disabled: Boolean(o.problem) }, text);
+    }));
+    control.value = String(value);
+    if (control.selectedIndex < 0 && control.options.length) {
+      control.prepend(el("option", { value: "" }, "Choose one"));
+      control.value = "";
+    }
+  }
+  function tagBox(name, label) {
+    const box = el("div", { className: "tags" });
+    const set = el("fieldset", { hidden: true }, el("legend", {}, label), box);
+    set.fillTags = (tags) => {
+      const chosen = new Set(settings[name] ?? []);
+      box.replaceChildren(...tags.map((tag) => el("label", { className: "tick" },
+        el("input", { type: "checkbox", value: String(tag.value), checked: chosen.has(tag.value) }), el("span", {}, tag.label))));
+      set.hidden = tags.length === 0;
+    };
+    set.values = () => [...box.querySelectorAll("input:checked")].map((input) => Number(input.value));
+    controls[name] = set;
+    return set;
+  }
+
+  const keyHint = server.saved ? "Saved. Leave empty to keep it." : "In " + service + ": Settings > General > Security.";
+  const connect = el("button", { type: "button" }, server.saved ? "Test connection" : "Connect");
+  const save = el("button", { type: "submit", className: "main" }, "Save changes");
+  const remove = el("button", { type: "button", className: "danger", hidden: !server.saved }, "Remove server");
+
+  const anime = el("div", { className: "nested", hidden: !settings.anime_enabled },
+    field("anime_root_folder", "Anime root folder", el("select")),
+    field("anime_quality_profile_id", "Anime quality profile", el("select")),
+    tagBox("anime_tags", "Anime tags"));
+  const details = el("div", { hidden: true },
+    field("quality_profile_id", "Quality profile", el("select", { required: true }),
+      server.is_4k ? "It has to allow 2160p." : "It must not allow 2160p, or people without 4K access could get 4K."),
+    field("root_folder", "Root folder", el("select", { required: true })),
+    tagBox("tags", "Tags"));
+  if (server.kind === "radarr") {
+    details.append(
+      tick("monitor_movies", "Monitor movies", "When off, movies are added and nothing is searched until someone starts it in Radarr."),
+      tick("search_on_add", "Search right away", "When off, Radarr waits for new releases to appear."),
+      field("minimum_availability", "Minimum availability", choose("minimum_availability",
+        [{ value: "announced", label: "Announced" }, { value: "inCinemas", label: "In cinemas" }, { value: "released", label: "Released" }],
+        settings.minimum_availability)));
+  } else {
+    details.append(
+      tick("search_on_add", "Search right away", "When off, Sonarr waits for new releases to appear."),
+      field("monitor", "Episodes to get for a whole series", choose("monitor",
+        monitors.map(([value, label]) => ({ value, label })), settings.monitor), "A request for single seasons gets only those."),
+      field("series_type", "Series type", choose("series_type",
+        [{ value: "standard", label: "Standard" }, { value: "daily", label: "Daily" }, { value: "anime", label: "Anime" }], settings.series_type)),
+      tick("season_folder", "Use season folders"),
+      field("metadata_language", "Metadata language", el("select")));
+  }
+  details.append(tick("anime_enabled", "Different settings for anime"), anime, el("div", { className: "row" }, save, remove));
+  controls.anime_enabled.addEventListener("change", () => { anime.hidden = !controls.anime_enabled.checked; });
+
+  const form = el("form", { noValidate: true },
+    field("url", "Address", el("input", {
+      type: "url", required: true, value: settings.url, autocomplete: "off", spellcheck: false,
+      autocapitalize: "none", inputMode: "url", enterKeyHint: "next",
+    }), server.kind === "radarr" ? "For example http://radarr:7878" : "For example http://sonarr:8989"),
+    field("api_key", "API key", el("input", {
+      type: "password", autocomplete: "off", spellcheck: false, autocapitalize: "none", enterKeyHint: "done",
+    }), keyHint),
+    el("div", { className: "row field" }, connect),
+    details, status);
+  form.setAttribute("aria-labelledby", id("title"));
+
+  function values() {
+    const out = { slot: server.slot };
+    for (const [name, control] of Object.entries(controls)) {
+      if (control.values) out[name] = control.values();
+      else if (control.type === "checkbox") out[name] = control.checked;
+      else if (["quality_profile_id", "anime_quality_profile_id", "metadata_language"].includes(name)) out[name] = Number(control.value) || 0;
+      else out[name] = control.value.trim();
+    }
+    return out;
+  }
+  // Errors go to their fields, and the focus to the first of them.
+  function show(result) {
+    if (result.error) { say(result.error, "bad"); return false; }
+    if (!result.fields) return true;
+    let first;
+    for (const [name, message] of Object.entries(result.fields)) {
+      const control = controls[name];
+      const error = control && document.getElementById(id(name) + "-error");
+      if (!error) { say(message, "bad"); continue; }
+      error.textContent = message;
+      error.hidden = false;
+      control.setAttribute("aria-invalid", "true");
+      if (!first || control.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING) first = control;
+    }
+    if (first) { say("Check the marked settings.", "bad"); first.focus(); }
+    return false;
+  }
+  async function busy(button, text, work) {
+    if (form.dataset.busy) return;
+    form.dataset.busy = "yes";
+    button.setAttribute("aria-disabled", "true");
+    say(text);
+    try { await work(); } finally {
+      delete form.dataset.busy;
+      button.removeAttribute("aria-disabled");
+    }
+  }
+  function offer(found) {
+    const none = (label) => [{ value: "", label }];
+    fill(controls.quality_profile_id, found.profiles, settings.quality_profile_id);
+    fill(controls.root_folder, found.folders, settings.root_folder || (found.folders.length === 1 ? found.folders[0].value : ""));
+    fill(controls.anime_quality_profile_id, [...none("Same as above"), ...found.profiles], settings.anime_quality_profile_id || "");
+    fill(controls.anime_root_folder, [...none("Same as above"), ...found.folders], settings.anime_root_folder);
+    controls.tags.fillTags(found.tags);
+    controls.anime_tags.fillTags(found.tags);
+    if (controls.metadata_language) {
+      fill(controls.metadata_language, [...none("Sonarr's own choice"), ...found.languages], settings.metadata_language || "");
+      controls.metadata_language.closest(".field").hidden = found.languages.length === 0;
+    }
+    details.hidden = false;
+  }
+  const test = () => busy(connect, "Connecting…", async () => {
+    // What is chosen already survives another test.
+    if (!details.hidden) { const { url, api_key, slot, ...rest } = values(); Object.assign(settings, rest); }
+    const result = await call("/check", { slot: server.slot, url: controls.url.value, api_key: controls.api_key.value });
+    if (show(result)) { offer(result); say("Connected to " + result.server + ".", "good"); }
+  });
+  connect.addEventListener("click", test);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (details.hidden) { test(); return; } // Enter in the first two fields
+    busy(save, "Saving…", async () => {
+      const result = await call("/save", values());
+      if (show(result)) { draw(result); document.getElementById(id("title")).focus(); note(server.slot, "Saved."); }
+    });
+  });
+  remove.addEventListener("click", async () => {
+    if (!await confirmRemoval("Remove " + server.name + "?")) { remove.focus(); return; }
+    busy(remove, "Removing…", async () => {
+      const result = await call("/remove", { slot: server.slot });
+      if (show(result)) { draw(result); document.getElementById(id("title")).focus(); note(server.slot, "Removed."); }
+    });
+  });
+
+  const card = el("section", {}, el("header", {},
+    el("h2", { id: id("title"), tabIndex: -1 }, server.name),
+    el("span", { className: "quiet" }, server.saved ? "Set up" : server.is_4k ? "Optional" : "Not set up")), form);
+  card.note = (text) => say(text, "good");
+  card.load = () => { if (server.saved) test(); };
+  card.dataset.slot = server.slot;
+  return card;
+}
+
+const dialog = document.getElementById("confirm");
+function confirmRemoval(title) {
+  document.getElementById("confirm-title").textContent = title;
+  return new Promise((resolve) => {
+    let yes = false;
+    document.getElementById("confirm-yes").onclick = () => { yes = true; dialog.close(); };
+    document.getElementById("confirm-no").onclick = () => dialog.close();
+    dialog.addEventListener("close", () => resolve(yes), { once: true });
+    dialog.showModal();
+    document.getElementById("confirm-no").focus();
+  });
+}
+
+const list = document.getElementById("servers");
+const pageStatus = document.getElementById("page-status");
+const note = (slot, text) => list.querySelector(`[data-slot="${slot}"]`).note(text);
+function draw(result) {
+  list.replaceChildren(...result.servers.map(serverCard));
+}
+(async () => {
+  const result = await call("/data");
+  if (result.error) { pageStatus.textContent = result.error; pageStatus.className = "status bad"; return; }
+  pageStatus.textContent = "";
+  draw(result);
+  for (const card of list.children) card.load();
+})();
+</script>
+</body>
+</html>
