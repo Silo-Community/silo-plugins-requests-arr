@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -82,7 +83,7 @@ func TestSubmitMovieAdoptsExistingMovie(t *testing.T) {
 		if got := r.URL.Query().Get("tmdbId"); got != "550" {
 			t.Fatalf("tmdbId = %q, want 550", got)
 		}
-		w.Write([]byte(`[{"id":42,"tmdbId":550,"qualityProfileId":99,"rootFolderPath":"/existing"}]`))
+		_, _ = w.Write([]byte(`[{"id":42,"tmdbId":550,"qualityProfileId":99,"rootFolderPath":"/existing","monitored":true,"hasFile":true}]`))
 	}))
 	defer server.Close()
 
@@ -99,7 +100,7 @@ func TestSubmitMovieAdoptsExistingMovie(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SubmitMovie returned error: %v", err)
 	}
-	if result.ExternalID != "42" || result.ExternalStatus != "queued" {
+	if result.ExternalID != "42" || result.ExternalStatus != "existing" {
 		t.Fatalf("result = %+v, want adopted Radarr movie 42", result)
 	}
 }
@@ -140,7 +141,7 @@ func TestSubmitMovieRecoversWhenConcurrentAddWins(t *testing.T) {
 					w.Write([]byte(`[]`))
 					return
 				}
-				w.Write([]byte(`[{"id":42,"tmdbId":550}]`))
+				w.Write([]byte(`[{"id":42,"tmdbId":550,"monitored":true,"qualityProfileId":7}]`))
 				return
 			}
 			http.Error(w, "already added", http.StatusBadRequest)
@@ -224,7 +225,7 @@ func TestSubmitMovieRecoversFromEmptyAddResponse(t *testing.T) {
 					w.Write([]byte(`[]`))
 					return
 				}
-				w.Write([]byte(`[{"id":99,"tmdbId":550,"title":"Fight Club"}]`))
+				w.Write([]byte(`[{"id":99,"tmdbId":550,"title":"Fight Club","monitored":true,"qualityProfileId":7}]`))
 				return
 			}
 		default:
@@ -531,5 +532,97 @@ func TestListMovieIntegrationOptionsLoadsChoices(t *testing.T) {
 	}
 	if len(options.Tags) != 1 || options.Tags[0].ID != 2 {
 		t.Fatalf("tags = %+v, want id 2", options.Tags)
+	}
+}
+
+func TestReuseMovieEnablesMonitoring(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		monitor bool
+		code    int
+	}{{"enabled", true, 200}, {"disabled", false, 200}, {"refused", true, 403}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var writes int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /api/v3/movie":
+					_, _ = w.Write([]byte(`[{"id":42,"tmdbId":550,"qualityProfileId":99,"rootFolderPath":"/existing","monitored":false,"hasFile":false}]`))
+				case "PUT /api/v3/movie/editor":
+					writes++
+					var editor map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&editor); err != nil || len(editor) != 2 || editor["monitored"] != true || !reflect.DeepEqual(editor["movieIds"], []any{float64(42)}) {
+						t.Errorf("unexpected edit %v (%v)", editor, err)
+					}
+					w.WriteHeader(tc.code)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			profile := 7
+			got, err := NewRadarrClient(server.Client()).SubmitMovie(t.Context(), Request{MediaType: MediaTypeMovie, TMDBID: 550}, Instance{BaseURL: server.URL, APIKeyRef: "key", QualityProfileID: &profile, Options: map[string]any{"monitored": tc.monitor, "search_on_add": false}})
+			if (err != nil) != (tc.code != 200) || tc.monitor != (writes == 1) || err == nil && got.ExternalID != "42" {
+				t.Fatalf("writes %d, result %+v, error %v", writes, got, err)
+			}
+		})
+	}
+}
+
+func TestReuseMovieSearch(t *testing.T) {
+	for _, tc := range []struct {
+		name, queue, commands string
+		search, warning       bool
+	}{
+		{name: "missing", queue: "[]", commands: `[{"name":"MoviesSearch","status":"completed","body":{"movieIds":[42]}},{"name":"MoviesSearch","status":"started","body":{"movieIds":[1]}}]`, search: true},
+		{name: "downloading", queue: `[{"movieId":42,"status":"downloading"}]`},
+		{name: "pending search", queue: "[]", commands: `[{"name":"MoviesSearch","status":"queued","body":{"movieIds":[1,42]}}]`},
+		{name: "running search", queue: "[]", commands: `[{"name":"MoviesSearch","status":"started","body":{"movieIds":[42]}}]`},
+		{name: "queue unavailable", warning: true},
+		{name: "commands unavailable", queue: "[]", warning: true},
+		{name: "lost command reply", queue: "[]", commands: "[]", search: true, warning: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /api/v3/movie":
+					_, _ = w.Write([]byte(`[{"id":42,"tmdbId":550,"qualityProfileId":99,"rootFolderPath":"/existing","monitored":true,"hasFile":false}]`))
+				case "GET /api/v3/queue/details":
+					if r.URL.Query().Get("movieId") != "42" {
+						t.Errorf("wrong queue %s", r.URL)
+					}
+					if tc.queue == "" {
+						w.WriteHeader(503)
+						return
+					}
+					_, _ = w.Write([]byte(tc.queue))
+				case "GET /api/v3/command":
+					if tc.commands == "" {
+						w.WriteHeader(503)
+						return
+					}
+					_, _ = w.Write([]byte(tc.commands))
+				case "POST /api/v3/command":
+					posts++
+					var cmd map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil || len(cmd) != 2 || cmd["name"] != "MoviesSearch" || !reflect.DeepEqual(cmd["movieIds"], []any{float64(42)}) {
+						t.Errorf("unexpected command %v (%v)", cmd, err)
+					}
+					if tc.warning {
+						w.WriteHeader(502)
+					}
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			profile := 7
+			got, err := NewRadarrClient(server.Client()).SubmitMovie(t.Context(), Request{MediaType: MediaTypeMovie, TMDBID: 550}, Instance{BaseURL: server.URL, APIKeyRef: "key", QualityProfileID: &profile})
+			if err != nil || tc.search != (posts == 1) || got.ExternalID != "42" || (got.ExternalStatus == "existing_search_unconfirmed") != tc.warning {
+				t.Fatalf("posts %d, result %+v, error %v", posts, got, err)
+			}
+		})
 	}
 }

@@ -1,14 +1,62 @@
 # Silo Requests: Sonarr / Radarr
 
-A Silo host plugin that fulfills Silo content requests (movies and series)
-against one or more Sonarr/Radarr instances. It implements the
-`request_router.v1` capability defined in the Silo plugin SDK, letting Silo
-route an approved request to the correct instance (HD vs. 4K, anime overrides,
-per-instance root folder / quality profile / tags) and trigger the add + search.
+Radarr handles movie requests by TMDB ID. Sonarr handles series requests
+by TVDB ID. Add a connection for each service in Silo, then choose its
+quality profile and root folder. Silo supplies the connection and its
+credentials on each call. The plugin stores no local state.
 
-The plugin is stateless: it stores nothing. All credentials and per-connection
-configuration (service endpoint, API key, root folder, quality profile, tags,
-default/4K/anime flags, etc.) are supplied by the Silo host on every call.
+## Request versions
+
+The plugin supports `request_router.v1` and revision 1 of the SDK's request
+fulfillment service. When both sides negotiate `results.v1`, each connection
+offers one independently selectable result.
+
+| Connection | Result ID | What Silo checks in the library |
+| --- | --- | --- |
+| Standard | `standard` | A file with a known height below 2160 |
+| 4K instance | `uhd` | A file with a height of 2160 |
+
+Use separate instances to get both copies of a title. Two connections to
+the same service URL cannot produce separate orders in one plan. Choose
+profiles that deliver the configured resolution. A profile name or an
+accepted add alone cannot confirm delivery.
+
+Silo controls routing, version access and approval. An administrator can
+let requesters or approvers choose a profile or folder. The choices come
+from the selected service. Silo displays numbered folders to requesters.
+The plugin checks selections again before ordering. Advanced routes can
+supply a folder or override the connection settings. In Standard routing
+the plugin selects Sonarr's anime numbering for anime and applies any
+configured anime profile, folder and tags.
+
+Older hosts can continue to call `Fulfill` and `CheckStatus`. Imported
+`is_default_4k` connections keep their 4K tier. The original
+`search_for_movie` and `search_for_missing_episodes` options take priority
+over `search_on_add` when reading an old connection. An explicit route
+override takes priority over the connection.
+
+## Submission and recovery
+
+Planning makes no changes to either service. A failed lookup before
+submission can be retried. If a reply is lost, the plugin checks the
+original service, title and requested settings. An ambiguous match stays
+unconfirmed. Status checks never resubmit an add or start a search.
+If Sonarr accepted a series but its monitoring setup failed, Silo keeps
+the series ID so an administrator can check the existing entry before retrying.
+
+## Existing Radarr movies
+
+For an approved movie request, the plugin first looks up the TMDB ID in the
+selected Radarr instance. If the movie already exists, the plugin reuses its
+Radarr ID. It keeps the existing profile, folder and tags. A conflict with
+an explicitly chosen profile or folder stops the request before any edit.
+
+**Monitor movies** defaults to on. Turn it off to keep existing monitoring
+unchanged and add new movies unmonitored. With **Search on add** enabled,
+it asks Radarr to search if the movie has no file, no queue entry and no
+active movie search. If the plugin cannot check or confirm a search, it
+still returns the existing movie ID with a warning. Checking status or
+recovering a lost add response never changes monitoring or starts a search.
 
 ## Season requests
 
@@ -25,7 +73,7 @@ if that episode starts a Sonarr season. Without a match or both pieces of
 information, it uses the season number. Specials always use season 0.
 
 Starting at the premiere, the plugin counts the requested number of
-regular episodes in air date order. It uses a season search when the
+regular episodes in air date order. It sets season flags when the
 request covers a full Sonarr season. For part of a season, it monitors
 only the matched episodes and searches for those still missing. For
 example, if a 60-episode request spans three Sonarr seasons of 24 episodes,
@@ -38,14 +86,27 @@ the third. People still request seasons in Silo.
 - If Sonarr is still adding the series and no target succeeded, Silo can
   retry the submission. When another quality already succeeded, an admin
   may need to retry the failed quality.
-- Existing series keep their other monitoring settings. The plugin skips
-  searches for complete seasons and honors the connection's search setting.
+- On an existing series the plugin restores monitoring for the requested
+  seasons and episodes without turning off other monitoring. A whole-series
+  request follows the connection's Monitor policy. Recent includes the
+  previous 90 days and future episodes. Specials require an explicit request.
+  A conflicting profile or folder choice stops the request before any edit.
+- With Search on add enabled, the plugin searches only for missing, aired
+  episodes outside the download queue and active searches. If it cannot
+  confirm that search, Silo records a warning alongside the reused series ID.
+  Status checks never issue searches. If a date-matched add loses its reply,
+  the initial submission can still finish monitoring and search because the
+  add itself left every season off and did not ask for a search.
+- Turning on a season in Sonarr also enables all of its episodes. For Recent
+  and Future, the plugin restores previously unmonitored episodes outside the
+  policy. If that update fails, check episode monitoring before retrying.
 - Only the selected seasons and episodes count toward progress and completion.
   If Sonarr later lists a missing, aired episode that it isn't monitoring,
   the plugin flags the target for an admin to retry.
 
-The connection's Monitor policy applies only to whole-series requests. Radarr
-ignores seasons.
+The connection's Monitor policy applies only to whole series requests.
+**Search for quality upgrades on add** lets Sonarr look for episodes below
+the selected quality cutoff. It defaults to off.
 
 ## Download progress
 

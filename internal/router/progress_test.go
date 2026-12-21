@@ -21,8 +21,10 @@ func TestCheckStatusCarriesDownloadProgress(t *testing.T) {
 				"downloadId":"abc","size":2000.0,"sizeleft":1500.0,"estimatedCompletionTime":"2026-09-28T12:10:00Z"}]`))
 		case r.URL.Path == "/api/v3/queue/details" && r.URL.Query().Get("movieId") == "43":
 			_, _ = w.Write([]byte(`[]`))
+		case r.URL.Path == "/api/v3/movie/42":
+			_, _ = w.Write([]byte(`{"id":42,"tmdbId":550}`))
 		case r.URL.Path == "/api/v3/movie/43":
-			_, _ = w.Write([]byte(`{"id":43,"hasFile":true}`))
+			_, _ = w.Write([]byte(`{"id":43,"tmdbId":550,"hasFile":true}`))
 		default:
 			http.Error(w, "unexpected "+r.URL.String(), http.StatusNotFound)
 		}

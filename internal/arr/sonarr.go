@@ -3,6 +3,7 @@ package arr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -25,6 +26,10 @@ var SeriesMonitorPolicies = []string{"all", "future", "recent", "lastSeason", "f
 // policy that is actually sent.
 const DefaultSeriesMonitorPolicy = "all"
 
+func monitorsNewSeasons(policy string) bool {
+	return policy == "all" || policy == "recent" || policy == "future"
+}
+
 // IsSeriesMonitorPolicy reports whether policy is one of SeriesMonitorPolicies.
 func IsSeriesMonitorPolicy(policy string) bool {
 	return slices.Contains(SeriesMonitorPolicies, policy)
@@ -39,6 +44,7 @@ type SonarrClient struct {
 }
 
 type seriesResource struct {
+	Status           string           `json:"status,omitempty"`
 	ID               int              `json:"id,omitempty"`
 	Title            string           `json:"title,omitempty"`
 	TVDBID           int              `json:"tvdbId,omitempty"`
@@ -54,8 +60,8 @@ type seriesResource struct {
 	MonitorNewItems  string           `json:"monitorNewItems,omitempty"`
 	// Language is the series' metadata language. Sonarr v4 has none and
 	// ignores it.
-	Language   *languageRef     `json:"language,omitempty"`
-	AddOptions addSeriesOptions `json:"addOptions,omitempty"`
+	Language   *languageRef      `json:"language,omitempty"`
+	AddOptions *addSeriesOptions `json:"addOptions,omitempty"`
 }
 
 // languageRef names a Sonarr language. Sonarr matches languages by id alone.
@@ -82,6 +88,7 @@ type addSeriesOptions struct {
 // payload does not grow read-only fields.
 type seriesStatusResource struct {
 	ID         int                    `json:"id,omitempty"`
+	TVDBID     int                    `json:"tvdbId"`
 	Statistics seriesStatisticsSubset `json:"statistics"`
 	Seasons    []seasonResource       `json:"seasons"`
 	// AddOptions is set until Sonarr has finished adding the series (its
@@ -113,7 +120,7 @@ func (c *SonarrClient) ListSeriesIntegrationOptions(ctx context.Context, integra
 	if err != nil {
 		return nil, err
 	}
-	qualityProfiles, err := ListQualityProfiles(ctx, client)
+	qualityProfiles, err := ListQualityProfiles(ctx, client, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +145,7 @@ func (c *SonarrClient) ListSeriesIntegrationOptions(ctx context.Context, integra
 // already has it.
 //
 // A request for the whole series (no seasons) adds it under the connection's
-// monitor policy and adopts an existing series as it is. A request that names
+// monitor policy or extends an existing series under that policy. A request that names
 // seasons acquires only those: a new series is added with only the requested
 // seasons monitored (with TMDB air dates, it is added with none and the
 // matched seasons or episodes are monitored once Sonarr finishes adding
@@ -160,15 +167,15 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 	client := httpclient.New(integration.BaseURL, integration.APIKeyRef, c.httpClient)
 	existing, found, err := c.findSeriesByTVDBID(ctx, client, *req.TVDBID)
 	if err != nil {
-		return FulfillmentResult{}, err
+		return FulfillmentResult{}, preflightError(err)
 	}
 	if found {
-		return c.adoptSeries(ctx, client, existing, req, integration)
+		return c.reuseSeries(ctx, client, existing, req, integration)
 	}
 
 	series, err := c.lookupSeries(ctx, client, *req.TVDBID)
 	if err != nil {
-		return FulfillmentResult{}, err
+		return FulfillmentResult{}, preflightError(err)
 	}
 	search := searchOnAdd(integration)
 	series.RootFolderPath = integration.RootFolder
@@ -178,13 +185,13 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 	series.SeriesType = StringOption(integration.Options, "series_type", "standard")
 	series.Tags = integration.Tags
 	if series.Language, err = metadataLanguage(ctx, client, integration); err != nil {
-		return FulfillmentResult{}, err
+		return FulfillmentResult{}, preflightError(err)
 	}
 	byAirDate := datedSeasons(req)
 	if byAirDate {
 		// Sonarr lists the episodes to match only after it adds the series,
 		// so it is added with nothing monitored or searched and its seasons
-		// are monitored once matched (see adoptSeries).
+		// are monitored once matched (see finishSeriesAdd).
 		seasons := make([]seasonResource, 0, len(series.Seasons))
 		for _, season := range series.Seasons {
 			seasons = append(seasons, seasonResource{SeasonNumber: season.SeasonNumber})
@@ -192,11 +199,11 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 		series.Monitored = true
 		series.Seasons = seasons
 		series.MonitorNewItems = "none"
-		series.AddOptions = addSeriesOptions{}
+		series.AddOptions = &addSeriesOptions{}
 	} else if len(req.Seasons) > 0 {
 		seasons, err := monitorOnlySeasons(series.Seasons, req.Seasons)
 		if err != nil {
-			return FulfillmentResult{}, err
+			return FulfillmentResult{}, preflightError(err)
 		}
 		// Monitored stays true: an unmonitored series grabs nothing. Leaving
 		// addOptions.monitor unset makes Sonarr take each season's monitored
@@ -206,7 +213,7 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 		series.Monitored = true
 		series.Seasons = seasons
 		series.MonitorNewItems = "none"
-		series.AddOptions = addSeriesOptions{
+		series.AddOptions = &addSeriesOptions{
 			SearchForMissingEpisodes:     search,
 			SearchForCutoffUnmetEpisodes: BoolOption(integration.Options, "search_for_cutoff_unmet", false),
 		}
@@ -215,43 +222,117 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 		// decides the seasons itself.
 		series.Seasons = nil
 		series.MonitorNewItems = ""
-		series.AddOptions = addSeriesOptions{
+		series.AddOptions = &addSeriesOptions{
 			Monitor:                      StringOption(integration.Options, "monitor", DefaultSeriesMonitorPolicy),
 			SearchForMissingEpisodes:     search,
 			SearchForCutoffUnmetEpisodes: BoolOption(integration.Options, "search_for_cutoff_unmet", false),
 		}
 	}
 
+	// A dated add leaves all episodes unmonitored. Keep time to find the
+	// series and finish setup if Sonarr creates it but its reply stalls.
+	postCtx := ctx
+	if deadline, ok := ctx.Deadline(); byAirDate && ok {
+		reserve := min(5*time.Second, time.Until(deadline)/2)
+		var cancel context.CancelFunc
+		postCtx, cancel = context.WithDeadline(ctx, deadline.Add(-reserve))
+		defer cancel()
+	}
 	var created seriesResource
-	if postErr := client.PostJSON(ctx, "/api/v3/series", series, &created); postErr != nil {
-		// The series may have been added between the preflight lookup and POST,
-		// or the POST may have succeeded even though its response was lost.
-		// Recover either case without hiding a genuine add failure.
+	if postErr := client.PostJSON(postCtx, "/api/v3/series", series, &created); postErr != nil {
+		// A duplicate never applied our settings. A dated add requested
+		// neither monitoring nor search, even if its reply was lost.
+		status, rejected := errors.AsType[*httpclient.StatusError](postErr)
+		duplicate := duplicateSeries(postErr)
+		if !duplicate {
+			integration = integration.forRecovery()
+		}
+		if duplicate || byAirDate && (!rejected || TemporaryServiceError(postErr)) {
+			if existing, found := c.waitForSeriesID(ctx, client, *req.TVDBID); found {
+				result, err := c.reuseSeries(ctx, client, existing, req, integration)
+				if err != nil && !duplicate && result.ExternalID == "" {
+					// A lost response may have left an unconfigured series.
+					// The host must reconcile before sending any more writes.
+					return AcceptedWithoutResponse("sonarr"), err
+				}
+				return result, err
+			}
+			if duplicate {
+				return FulfillmentResult{}, ErrStillAdding
+			}
+			// An intermediary may have returned 429 after the add was submitted.
+			if rejected && status.StatusCode == http.StatusTooManyRequests {
+				return FulfillmentResult{}, errors.New("sonarr: could not confirm the series add after rate limiting")
+			}
+			return FulfillmentResult{}, postErr
+		}
 		if existing, found, lookupErr := c.findSeriesByTVDBID(ctx, client, *req.TVDBID); lookupErr == nil && found {
-			return c.adoptSeries(ctx, client, existing, req, integration)
+			if !integration.matchesChoices(existing.QualityProfileID, existing.RootFolderPath) {
+				return conflictingAdd("sonarr", postErr)
+			}
+			// A lost add reply may already have scheduled a search. Never
+			// submit another command while resolving that uncertainty.
+			if ok, err := seriesMonitoringConfirmed(ctx, client, existing, req, integration); err == nil && ok {
+				return resultFromSeries(existing), nil
+			}
 		}
 		return FulfillmentResult{}, postErr
 	}
+	if created.TVDBID != 0 && created.TVDBID != *req.TVDBID {
+		return FulfillmentResult{}, fmt.Errorf("sonarr: the add response identified a different series")
+	}
 	if created.ID == 0 {
+		integration = integration.forRecovery()
 		// POST accepted but Sonarr returned an empty body. Recover the new
 		// series' Sonarr ID by listing series filtered by TVDB ID; without the
 		// ID the reconcile loop cannot advance the request.
 		if existing, found, lookupErr := c.findSeriesByTVDBID(ctx, client, *req.TVDBID); lookupErr == nil && found {
-			if byAirDate {
-				return c.adoptSeries(ctx, client, existing, req, integration)
+			if !integration.matchesChoices(existing.QualityProfileID, existing.RootFolderPath) {
+				return conflictingAdd("sonarr", nil)
 			}
-			return resultFromSeries(existing), nil
+			if !byAirDate {
+				// A matching series may have been added concurrently.
+				// Confirm its monitoring without scheduling another search.
+				if ok, err := seriesMonitoringConfirmed(ctx, client, existing, req, integration); err == nil && ok {
+					return resultFromSeries(existing), nil
+				}
+				return AcceptedWithoutResponse("sonarr"), nil
+			}
+			return resultFromSeries(existing), c.finishSeriesAdd(ctx, client, existing, req, integration)
 		}
 		if byAirDate {
 			// There is no add-time search to make progress without the ID.
-			return FulfillmentResult{}, ErrStillAdding
+			return AcceptedWithoutResponse("sonarr"), ErrStillAdding
 		}
 		return AcceptedWithoutResponse("sonarr"), nil
 	}
 	if byAirDate {
-		return c.adoptSeries(ctx, client, created, req, integration)
+		created.TVDBID = *req.TVDBID
+		return resultFromSeries(created), c.finishSeriesAdd(ctx, client, created, req, integration)
 	}
 	return resultFromSeries(created), nil
+}
+
+// A matching TVDB ID alone cannot distinguish a concurrent add from a
+// lost acknowledgement. Sonarr marks an actual duplicate with a validator
+// code independent of the localized error message.
+func duplicateSeries(err error) bool {
+	status, ok := errors.AsType[*httpclient.StatusError](err)
+	if !ok || status.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	var failures []struct {
+		ErrorCode string `json:"errorCode"`
+	}
+	if json.Unmarshal([]byte(status.Body), &failures) != nil {
+		return false
+	}
+	for _, failure := range failures {
+		if failure.ErrorCode == "SeriesExistsValidator" {
+			return true
+		}
+	}
+	return false
 }
 
 // searchOnAdd reports whether the connection searches for what it adds.
@@ -264,82 +345,131 @@ func searchOnAdd(integration Instance) bool {
 }
 
 // monitorOnlySeasons returns the series' seasons with only the requested ones
-// monitored. It fails when Sonarr knows none of them, since adding the series
-// would then acquire nothing.
+// monitored. A partial selection would silently lose part of the order.
 func monitorOnlySeasons(available []seasonResource, requested []int) ([]seasonResource, error) {
+	if err := requireSeasons(available, requested); err != nil {
+		return nil, err
+	}
 	out := make([]seasonResource, 0, len(available))
-	matched := false
 	for _, season := range available {
 		monitored := slices.Contains(requested, season.SeasonNumber)
-		matched = matched || monitored
 		out = append(out, seasonResource{SeasonNumber: season.SeasonNumber, Monitored: monitored})
-	}
-	if !matched {
-		return nil, noRequestedSeasonError(requested)
 	}
 	return out, nil
 }
 
-func noRequestedSeasonError(requested []int) error {
-	return fmt.Errorf("sonarr: the series has none of the requested seasons (%s) yet", joinInts(requested))
+func requireSeasons(available []seasonResource, requested []int) error {
+	var missing []int
+	for _, n := range requested {
+		if !slices.ContainsFunc(available, func(s seasonResource) bool { return s.SeasonNumber == n }) {
+			missing = append(missing, n)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	if len(missing) == len(requested) {
+		return fmt.Errorf("sonarr: the series has none of the requested seasons (%s) yet", joinInts(requested))
+	}
+	return fmt.Errorf("sonarr: the series is missing requested seasons (%s)", joinInts(missing))
 }
 
-// adoptSeries takes over a series Sonarr already has. A whole-series request
-// adopts it unchanged. A season request adds the requested seasons to what the
-// series monitors and searches them. One matched by air date waits until
-// Sonarr has finished adding the series (see waitUntilAdded), which it may
-// still be doing: just added, or added by an attempt whose answer was lost.
-func (c *SonarrClient) adoptSeries(ctx context.Context, client *httpclient.Client, existing seriesResource, req Request, integration Instance) (FulfillmentResult, error) {
+// Once a series is identified, pre-monitoring reads can safely time out
+// with ErrStillAdding. Leave the host time to receive that reply. Never
+// convert a timeout from a monitoring or search write into an automatic retry.
+func seriesReadContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok {
+		return context.WithDeadline(ctx, deadline.Add(-time.Second))
+	}
+	return context.WithCancel(ctx)
+}
+
+// finishSeriesAdd configures a successfully added series. An add with air
+// dates postponed monitoring and searches until Sonarr listed the episodes.
+// Otherwise the POST already requested them, even if its body was empty.
+func (c *SonarrClient) finishSeriesAdd(ctx context.Context, client *httpclient.Client, existing seriesResource, req Request, integration Instance) error {
+	if !integration.matchesChoices(existing.QualityProfileID, existing.RootFolderPath) {
+		return ErrChoiceConflict
+	}
 	if len(req.Seasons) == 0 {
-		return resultFromSeries(existing), nil
+		return nil
 	}
 	selection := seasonSelection{whole: req.Seasons}
 	var episodes []episodeResource
 	if datedSeasons(req) {
-		added, err := c.waitUntilAdded(ctx, client, existing.ID)
-		if err != nil {
-			return FulfillmentResult{}, err
-		}
-		episodes, err = regularEpisodes(ctx, client, existing.ID, added)
-		if temporarySonarrError(err) && ctx.Err() == nil {
-			return FulfillmentResult{}, ErrStillAdding
+		readCtx, cancel := seriesReadContext(ctx)
+		defer cancel()
+		added, err := c.waitUntilAdded(readCtx, client, existing.ID)
+		if readCtx.Err() != nil && ctx.Err() == nil {
+			return ErrStillAdding
 		}
 		if err != nil {
-			return FulfillmentResult{}, err
+			return err
+		}
+		episodes, err = regularEpisodes(readCtx, client, existing.ID, added)
+		if (readCtx.Err() != nil || TemporaryServiceError(err)) && ctx.Err() == nil {
+			return ErrStillAdding
+		}
+		if err != nil {
+			return err
 		}
 		selection = matchSeasons(episodes, req)
 	}
-	if err := c.addSeasons(ctx, client, existing.ID, selection, episodes, searchOnAdd(integration)); err != nil {
-		return FulfillmentResult{}, err
-	}
-	return resultFromSeries(existing), nil
+	return c.addSeasons(ctx, client, existing, selection, episodes, integration, false, false)
 }
 
 // Enable whole seasons through the series flags. A change to a season flag
 // affects every episode, so leave the flag alone for partial matches.
-func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client, seriesID int, selection seasonSelection, episodes []episodeResource, search bool) error {
+func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client, existing seriesResource, selection seasonSelection, episodes []episodeResource, integration Instance, reuse, wholeSeries bool) error {
+	seriesID := existing.ID
 	requested := selection.whole
 	path := "/api/v3/series/" + strconv.Itoa(seriesID)
 	var raw map[string]any
-	if err := client.GetJSON(ctx, path, &raw); err != nil {
-		return err
+	readCtx, cancel := seriesReadContext(ctx)
+	err := client.GetJSON(readCtx, path, &raw)
+	expired := readCtx.Err() != nil
+	cancel()
+	if expired && ctx.Err() == nil {
+		return ErrStillAdding
 	}
-	var current struct {
-		Monitored bool             `json:"monitored"`
-		Seasons   []seasonResource `json:"seasons"`
+	if err != nil {
+		return preflightError(err)
 	}
+	var current seriesResource
 	if err := remarshal(raw, &current); err != nil {
 		return fmt.Errorf("sonarr: read series %d: %w", seriesID, err)
 	}
 
+	// The series may have changed while Sonarr was adding its episodes.
+	if current.ID != seriesID || current.TVDBID != 0 && current.TVDBID != existing.TVDBID {
+		return fmt.Errorf("sonarr: cannot verify the original series")
+	}
+	if !integration.matchesChoices(current.QualityProfileID, current.RootFolderPath) {
+		return ErrChoiceConflict
+	}
+	if !wholeSeries {
+		if err := requireSeasons(current.Seasons, requested); err != nil {
+			return preflightError(err)
+		}
+	}
 	changed := !current.Monitored
-	known := len(selection.partial) > 0
+	if wholeSeries && current.MonitorNewItems == "none" {
+		policy := StringOption(integration.Options, "monitor", DefaultSeriesMonitorPolicy)
+		if monitorsNewSeasons(policy) {
+			raw["monitorNewItems"] = "all"
+			changed = true
+		}
+	}
 	var toSearch []int
+	var restore []episodeResource
 	for _, season := range current.Seasons {
+		if off, ok := selection.future[season.SeasonNumber]; ok && !season.Monitored {
+			changed = true
+			restore = append(restore, off...)
+		}
 		if !slices.Contains(requested, season.SeasonNumber) {
 			continue
 		}
-		known = true
 		changed = changed || !season.Monitored
 		// A monitored season's statistics count its aired episodes, so one
 		// with all of them on disk has nothing to fetch and a repeated
@@ -348,9 +478,6 @@ func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client
 		if !season.Monitored || !season.Statistics.complete() {
 			toSearch = append(toSearch, season.SeasonNumber)
 		}
-	}
-	if !known {
-		return noRequestedSeasonError(requested)
 	}
 
 	var monitorIDs, searchIDs []int
@@ -377,12 +504,14 @@ func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client
 			if !ok {
 				continue
 			}
-			if n, ok := season["seasonNumber"].(float64); ok && slices.Contains(requested, int(n)) {
-				season["monitored"] = true
+			if n, ok := season["seasonNumber"].(float64); ok {
+				_, future := selection.future[int(n)]
+				if future || slices.Contains(requested, int(n)) {
+					season["monitored"] = true
+				}
 			}
 		}
-		// Sonarr monitors every episode of a season whose flag turns on.
-		if err := client.DoJSON(ctx, http.MethodPut, path, raw, nil); err != nil {
+		if err := updateSeriesFlags(ctx, client, path, raw, restore); err != nil {
 			return err
 		}
 		episodes = nil // The series PUT changed episode flags.
@@ -392,10 +521,13 @@ func (c *SonarrClient) addSeasons(ctx context.Context, client *httpclient.Client
 	// "future" or "recent" policy leaves the aired ones off), which Sonarr
 	// would neither search nor count. Monitor them too.
 	if err := c.monitorSeasonEpisodes(ctx, client, seriesID, requested, episodes, monitorIDs); err != nil {
+		if changed {
+			return fmt.Errorf("%w: %w", errSeriesUpdated, err)
+		}
 		return err
 	}
 
-	if !search {
+	if reuse || !searchOnAdd(integration) {
 		return nil
 	}
 	for _, seasonNumber := range toSearch {
@@ -443,7 +575,7 @@ func (c *SonarrClient) monitorSeasonEpisodes(ctx context.Context, client *httpcl
 		}
 		episodes, err := seasonEpisodes(ctx, client, seriesID, seasonNumber)
 		if err != nil {
-			return err
+			return preflightError(err)
 		}
 		for _, episode := range episodes {
 			if !episode.Monitored && episode.SeasonNumber == seasonNumber {
@@ -500,12 +632,16 @@ func (c *SonarrClient) findSeriesByTVDBID(ctx context.Context, client *httpclien
 	if err := client.GetJSON(ctx, "/api/v3/series?"+values.Encode(), &matches); err != nil {
 		return seriesResource{}, false, err
 	}
+	var match seriesResource
 	for _, s := range matches {
 		if s.ID > 0 && s.TVDBID == tvdbID {
-			return s, true, nil
+			if match.ID != 0 && match.ID != s.ID {
+				return seriesResource{}, false, fmt.Errorf("sonarr: more than one series matches the requested TVDB ID")
+			}
+			match = s
 		}
 	}
-	return seriesResource{}, false, nil
+	return match, match.ID > 0, nil
 }
 
 func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integration Instance) (FulfillmentStatus, error) {
@@ -522,8 +658,8 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 	var series *seriesStatusResource
 	selection := seasonSelection{whole: req.Seasons}
 	var episodes []episodeResource
-	if datedSeasons(req) {
-		// Resolve the same seasons and episode IDs used for submission.
+	dated := datedSeasons(req)
+	if req.VerifyTitle || dated {
 		read, err := c.seriesByID(ctx, client, seriesID)
 		if isNotFound(err) {
 			return removedStatus("sonarr", seriesID, "series"), nil
@@ -531,7 +667,14 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 		if err != nil {
 			return FulfillmentStatus{}, err
 		}
+		if req.VerifyTitle && (read.ID != seriesID || req.TVDBID == nil || read.TVDBID != *req.TVDBID) {
+			return FulfillmentStatus{}, fmt.Errorf("sonarr: cannot verify the original series")
+		}
 		series = &read
+	}
+	if dated {
+		// Resolve the same seasons and episode IDs used for submission.
+		var err error
 		episodes, err = regularEpisodes(ctx, client, seriesID, series.Seasons)
 		if err != nil {
 			return FulfillmentStatus{}, err
@@ -574,13 +717,15 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 			}
 			series = &read
 		}
-		stats := series.Statistics
+		complete := series.Statistics.complete()
 		if len(req.Seasons) > 0 {
-			stats = seriesStatisticsSubset{}
-			for _, season := range series.Seasons {
-				if season.Statistics != nil && slices.Contains(selection.whole, season.SeasonNumber) {
-					stats.EpisodeCount += season.Statistics.EpisodeCount
-					stats.EpisodeFileCount += season.Statistics.EpisodeFileCount
+			complete = !selection.incomplete && (len(selection.whole) > 0 || len(selection.partial) > 0)
+			for _, n := range selection.whole {
+				if !slices.ContainsFunc(series.Seasons, func(s seasonResource) bool {
+					return s.SeasonNumber == n && s.Statistics.complete()
+				}) {
+					complete = false
+					break
 				}
 			}
 		}
@@ -593,10 +738,14 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 			if !partial && !slices.Contains(selection.whole, e.SeasonNumber) {
 				continue
 			}
-			if !e.HasFile && !e.aired(now) {
+			if e.HasFile {
 				continue
 			}
-			if !e.Monitored && !e.HasFile {
+			complete = false
+			if !e.aired(now) {
+				continue
+			}
+			if !e.Monitored {
 				return FulfillmentStatus{
 					Status:          StatusFailed,
 					IntegrationKind: "sonarr",
@@ -605,14 +754,8 @@ func (c *SonarrClient) CheckSeriesStatus(ctx context.Context, req Request, integ
 					Message:         fmt.Sprintf("Sonarr has unmonitored missing episodes in season %d. Retry the request to monitor them.", e.SeasonNumber),
 				}, nil
 			}
-			if partial {
-				stats.EpisodeCount++
-				if e.HasFile {
-					stats.EpisodeFileCount++
-				}
-			}
 		}
-		if stats.complete() {
+		if complete {
 			return FulfillmentStatus{
 				Status:          StatusCompleted,
 				IntegrationKind: "sonarr",

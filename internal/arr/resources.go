@@ -3,11 +3,30 @@ package arr
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
 )
+
+// ErrPreflight marks failures before the first upstream write.
+var ErrPreflight = errors.New("could not validate the order")
+
+func preflightError(err error) error {
+	return fmt.Errorf("%w: %w", ErrPreflight, err)
+}
+
+// TemporaryServiceError identifies errors safe to retry on a read. A write
+// with the same error may already have reached the service.
+func TemporaryServiceError(err error) bool {
+	if status, ok := errors.AsType[*httpclient.StatusError](err); ok {
+		return status.StatusCode == http.StatusRequestTimeout || status.StatusCode == http.StatusTooManyRequests || status.StatusCode >= 500
+	}
+	_, transport := errors.AsType[*url.Error](err)
+	return transport
+}
 
 type RootFolderResource struct {
 	Path       string `json:"path"`
@@ -17,8 +36,48 @@ type RootFolderResource struct {
 }
 
 type QualityProfileResource struct {
-	ID   int    `json:"id"`
-	Name string `json:"name"`
+	ID    int           `json:"id"`
+	Name  string        `json:"name"`
+	Items []qualityItem `json:"items"`
+}
+
+type qualityItem struct {
+	Allowed bool          `json:"allowed"`
+	Items   []qualityItem `json:"items"`
+	Quality struct {
+		Resolution int `json:"resolution"`
+	} `json:"quality"`
+}
+
+// A profile supports every resolution tier advertised by enabled qualities.
+// Ignore unclassified entries (e.g. DVD has resolution zero in Radarr).
+// Keep old profiles selectable if no enabled quality has a known height.
+func (p QualityProfileResource) supports(uhd bool) bool {
+	known := false
+	var allows func([]qualityItem) bool
+	allows = func(items []qualityItem) bool {
+		for _, item := range items {
+			if !item.Allowed {
+				continue
+			}
+			if len(item.Items) > 0 {
+				if allows(item.Items) {
+					return true
+				}
+				continue
+			}
+			height := item.Quality.Resolution
+			if height <= 0 {
+				continue
+			}
+			if uhd && height == 2160 || !uhd && height < 2160 {
+				return true
+			}
+			known = true
+		}
+		return false
+	}
+	return allows(p.Items) || !known
 }
 
 type TagResource struct {
@@ -98,13 +157,18 @@ func ListRootFolders(ctx context.Context, client *httpclient.Client) ([]Integrat
 	return out, nil
 }
 
-func ListQualityProfiles(ctx context.Context, client *httpclient.Client) ([]IntegrationQualityProfile, error) {
+// ListQualityProfiles accepts an optional requested tier. Administrative
+// configuration and locked profiles use the entire catalog.
+func ListQualityProfiles(ctx context.Context, client *httpclient.Client, uhd *bool) ([]IntegrationQualityProfile, error) {
 	var resources []QualityProfileResource
 	if err := client.GetJSON(ctx, "/api/v3/qualityprofile", &resources); err != nil {
 		return nil, err
 	}
 	out := make([]IntegrationQualityProfile, 0, len(resources))
 	for _, resource := range resources {
+		if uhd != nil && !resource.supports(*uhd) {
+			continue
+		}
 		out = append(out, IntegrationQualityProfile{
 			ID:   resource.ID,
 			Name: resource.Name,

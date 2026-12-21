@@ -78,6 +78,10 @@ func TestSubmitSeriesAdoptsExistingSeries(t *testing.T) {
 	qualityProfileID := 3
 	tvdbID := 121361
 	server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v3/series/24" {
+			_, _ = w.Write([]byte(`{"id":24,"tvdbId":121361,"qualityProfileId":99,"rootFolderPath":"/existing","monitored":true,"monitorNewItems":"all"}`))
+			return
+		}
 		if r.Method != http.MethodGet || r.URL.Path != "/api/v3/series" {
 			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
 		}
@@ -101,7 +105,7 @@ func TestSubmitSeriesAdoptsExistingSeries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SubmitSeries returned error: %v", err)
 	}
-	if result.ExternalID != "24" || result.ExternalStatus != "queued" {
+	if result.ExternalID != "24" || result.ExternalStatus != "existing" {
 		t.Fatalf("result = %+v, want adopted Sonarr series 24", result)
 	}
 }
@@ -144,7 +148,7 @@ func TestSubmitSeriesRecoversWhenConcurrentAddWins(t *testing.T) {
 					w.Write([]byte(`[]`))
 					return
 				}
-				w.Write([]byte(`[{"id":24,"tvdbId":121361}]`))
+				_, _ = w.Write([]byte(`[{"id":24,"tvdbId":121361,"monitored":true,"qualityProfileId":3}]`))
 				return
 			}
 			http.Error(w, "already added", http.StatusBadRequest)
@@ -230,7 +234,7 @@ func TestSubmitSeriesRecoversFromEmptyAddResponse(t *testing.T) {
 					w.Write([]byte(`[]`))
 					return
 				}
-				w.Write([]byte(`[{"id":77,"tvdbId":121361,"title":"Game of Thrones"}]`))
+				w.Write([]byte(`[{"id":77,"tvdbId":121361,"title":"Game of Thrones","monitored":true,"qualityProfileId":3}]`))
 				return
 			}
 		default:

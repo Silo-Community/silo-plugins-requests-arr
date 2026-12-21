@@ -18,6 +18,8 @@ func TestCheckStatusReportsFailedDownloads(t *testing.T) {
 	radarr := func(config string) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
+			case "/api/v3/movie/42":
+				_, _ = w.Write([]byte(`{"id":42,"tmdbId":550}`))
 			case "/api/v3/queue/details":
 				_, _ = w.Write([]byte(`[{"id":9,"movieId":42,"title":"Movie.2026.1080p","status":"completed","trackedDownloadStatus":"error",
 					"trackedDownloadState":"failedPending","downloadId":"abc","size":2000.0,"sizeleft":0.0}]`))

@@ -11,8 +11,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
 )
 
 // fakeSeason is one season of a fake Sonarr series. Files counts the aired
@@ -39,15 +42,17 @@ type fakeEpisode struct {
 // adds, series updates and episode monitoring the way Sonarr does, and records
 // what the plugin sent.
 type fakeSonarr struct {
-	t  *testing.T
-	mu sync.Mutex
+	status string
+	t      *testing.T
+	mu     sync.Mutex
 
-	tvdbID    int
-	seriesID  int // 0 until the series exists
-	monitored bool
-	seasons   []fakeSeason
-	episodes  []fakeEpisode
-	queue     string
+	tvdbID          int
+	seriesID        int // 0 until the series exists
+	monitored       bool
+	monitorNewItems string
+	seasons         []fakeSeason
+	episodes        []fakeEpisode
+	queue           string
 	// downloadClientConfig answers GET /api/v3/config/downloadclient.
 	downloadClientConfig string
 	// refreshPolls is how many series reads after an add still show its
@@ -69,7 +74,7 @@ type fakeSonarr struct {
 // monitored, as Sonarr's lookup does.
 func newFakeSonarr(t *testing.T, exists bool, seasons ...fakeSeason) *fakeSonarr {
 	f := &fakeSonarr{
-		t: t, tvdbID: 121361, seasons: seasons, monitored: true, queue: `[]`,
+		t: t, tvdbID: 121361, seasons: seasons, monitored: true, monitorNewItems: "all", queue: `[]`,
 		downloadClientConfig: `{"autoRedownloadFailed":true}`,
 	}
 	if exists {
@@ -117,10 +122,13 @@ func (f *fakeSonarr) seriesJSON() map[string]any {
 		})
 	}
 	series := map[string]any{
-		"id": f.seriesID, "tvdbId": f.tvdbID, "title": "Game of Thrones", "monitored": f.monitored,
+		"id": f.seriesID, "tvdbId": f.tvdbID, "title": "Game of Thrones", "monitored": f.monitored, "status": f.status,
 		"seasons": seasons,
 		// Fields the plugin does not model must survive a read-modify-write.
-		"path": "/tv/Game of Thrones", "qualityProfileId": 7, "monitorNewItems": "all",
+		"path": "/tv/Game of Thrones", "qualityProfileId": 7, "monitorNewItems": f.monitorNewItems,
+	}
+	if f.posted != nil {
+		series["qualityProfileId"] = f.posted["qualityProfileId"]
 	}
 	if f.refreshPolls > 0 {
 		series["addOptions"] = map[string]any{"searchForMissingEpisodes": false}
@@ -244,6 +252,8 @@ func (f *fakeSonarr) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusAccepted)
 		write([]any{})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/v3/command":
+		write([]any{})
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v3/command":
 		f.commands = append(f.commands, decode())
 		w.WriteHeader(http.StatusCreated)
@@ -262,12 +272,22 @@ func (f *fakeSonarr) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (f *fakeSonarr) searchedSeasons() []int {
 	var out []int
 	for _, c := range f.commands {
+		if c["name"] == "EpisodeSearch" {
+			for _, id := range episodeIDs(c) {
+				i := slices.IndexFunc(f.episodes, func(e fakeEpisode) bool { return e.ID == id })
+				if i < 0 {
+					f.t.Fatalf("unknown episode %d", id)
+				}
+				out = append(out, f.episodes[i].Season)
+			}
+			continue
+		}
 		if c["name"] != "SeasonSearch" || int(c["seriesId"].(float64)) != f.seriesID {
 			f.t.Fatalf("unexpected command %v", c)
 		}
 		out = append(out, int(c["seasonNumber"].(float64)))
 	}
-	return out
+	return slices.Compact(out)
 }
 
 func (f *fakeSonarr) seasonMonitored() map[int]bool {
@@ -301,13 +321,17 @@ func (f *fakeSonarr) submitRequest(t *testing.T, req Request, options map[string
 // submitWith submits req to the fake behind server, polling for Sonarr to
 // finish adding a new series every millisecond.
 func (f *fakeSonarr) submitWith(server *httptest.Server, req Request, options map[string]any) (FulfillmentResult, error) {
+	return f.submitWithContext(context.Background(), server, req, options)
+}
+
+func (f *fakeSonarr) submitWithContext(ctx context.Context, server *httptest.Server, req Request, options map[string]any) (FulfillmentResult, error) {
 	qualityProfileID := 3
 	tvdbID := f.tvdbID
 	req.MediaType, req.TVDBID, req.Title = MediaTypeSeries, &tvdbID, "Game of Thrones"
 	client := NewSonarrClient(server.Client())
 	client.addPoll = time.Millisecond
 	client.addWait = f.addWait
-	return client.SubmitSeries(context.Background(), req, Instance{
+	return client.SubmitSeries(ctx, req, Instance{
 		Kind:             "sonarr",
 		BaseURL:          server.URL,
 		APIKeyRef:        "sonarr-key",
@@ -371,8 +395,8 @@ func TestSubmitSeriesWithSeasonsExtendsExistingSeries(t *testing.T) {
 	f := newFakeSonarr(t, true,
 		fakeSeason{Number: 0, Episodes: 2},
 		fakeSeason{Number: 1, Monitored: true, Episodes: 10, Files: 10},
-		fakeSeason{Number: 2, Episodes: 10},
-		fakeSeason{Number: 3, Monitored: true, Episodes: 10, Files: 2},
+		fakeSeason{Number: 2, Episodes: 10, FirstAired: "2020-05-01"},
+		fakeSeason{Number: 3, Monitored: true, Episodes: 10, Files: 2, FirstAired: "2020-06-01"},
 		fakeSeason{Number: 4, Monitored: true, Episodes: 10},
 	)
 	// A "future" policy left season 3's aired episodes unmonitored.
@@ -381,6 +405,7 @@ func TestSubmitSeriesWithSeasonsExtendsExistingSeries(t *testing.T) {
 			f.episodes[i].Monitored = false
 		}
 	}
+	f.queue = `[{"seriesId":24,"episodeId":115}]`
 	f.submit(t, []int{2, 3}, map[string]any{"search_on_add": true})
 
 	if len(f.puts) != 1 {
@@ -402,8 +427,8 @@ func TestSubmitSeriesWithSeasonsExtendsExistingSeries(t *testing.T) {
 	if len(f.monitorCalls) != 1 || len(f.monitorCalls[0]) != 5 {
 		t.Fatalf("episode monitor calls = %v, want season 3's five unmonitored episodes", f.monitorCalls)
 	}
-	if got := f.searchedSeasons(); !slices.Equal(got, []int{2, 3}) {
-		t.Fatalf("searched seasons = %v, want [2 3]", got)
+	if len(f.commands) != 1 || f.commands[0]["name"] != "EpisodeSearch" || !slices.Equal(episodeIDs(f.commands[0]), []int{113, 114, 116, 117, 118, 119, 120, 121, 122, 125, 126, 127, 128, 129, 130, 131, 132}) {
+		t.Fatalf("wanted only missing episodes outside queue, got %v", f.commands)
 	}
 }
 
@@ -411,6 +436,7 @@ func TestSubmitSeriesWithSeasonsExtendsExistingSeries(t *testing.T) {
 // that is still missing episodes.
 func TestSubmitSeriesWithSeasonsConvergesOnRepeat(t *testing.T) {
 	f := newFakeSonarr(t, false, fourSeasons()...)
+	f.seasons[2].FirstAired = "2020-02-01"
 	f.submit(t, []int{1, 2}, map[string]any{"search_on_add": true})
 	if f.posted == nil {
 		t.Fatal("first request did not add the series")
@@ -442,10 +468,7 @@ func TestSubmitSeriesWithSeasonsHonoursSearchOnAdd(t *testing.T) {
 	}
 }
 
-// A whole-series request keeps today's behaviour: a new series follows the
-// monitor policy and sends no season flags, and an existing one is adopted
-// untouched.
-func TestSubmitSeriesWholeSeriesUnchanged(t *testing.T) {
+func TestSubmitSeriesWholeSeriesPolicy(t *testing.T) {
 	f := newFakeSonarr(t, false, fourSeasons()...)
 	f.submit(t, nil, map[string]any{"monitor": "lastSeason"})
 	addOptions := f.posted["addOptions"].(map[string]any)
@@ -460,9 +483,65 @@ func TestSubmitSeriesWholeSeriesUnchanged(t *testing.T) {
 	}
 
 	existing := newFakeSonarr(t, true, fourSeasons()...)
-	existing.submit(t, nil, nil)
-	if len(existing.puts) != 0 || len(existing.commands) != 0 || len(existing.monitorCalls) != 0 {
-		t.Fatalf("whole-series adoption changed the series: puts=%d commands=%v", len(existing.puts), existing.commands)
+	existing.monitored = false
+	result := existing.submit(t, nil, map[string]any{"monitor": "lastSeason", "search_on_add": false})
+	if result.ExternalStatus != "existing" || !existing.monitored || !maps.Equal(existing.seasonMonitored(), map[int]bool{0: false, 1: false, 2: false, 3: true}) || len(existing.commands) != 0 {
+		t.Fatalf("whole series adoption: %+v, monitoring %v, searches %v", result, existing.seasonMonitored(), existing.commands)
+	}
+}
+
+func TestReuseUpcomingSeries(t *testing.T) {
+	f := newFakeSonarr(t, true, fakeSeason{Number: 1})
+	f.monitored = false
+	f.monitorNewItems = "none"
+	f.status = "upcoming"
+	f.submit(t, nil, map[string]any{"monitor": "future"})
+	if !f.monitored || len(f.puts) != 1 || f.puts[0]["monitorNewItems"] != "all" || !f.seasons[0].Monitored || len(f.commands) > 0 {
+		t.Fatalf("upcoming series: %+v commands %v", f.puts, f.commands)
+	}
+}
+
+func TestReuseSeriesPolicy(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		policy string
+		want   []int
+		search []int
+	}{
+		{"all", []int{102, 103, 104, 105, 106}, []int{102, 103, 104}},
+		{"firstSeason", []int{102, 103}, []int{102, 103}},
+		{"lastSeason", []int{104, 105, 106}, []int{104}},
+		{"pilot", []int{102}, []int{102}},
+		{"future", []int{105, 106}, nil},
+		{"recent", []int{103, 104, 105, 106}, []int{103, 104}},
+	} {
+		t.Run(tc.policy, func(t *testing.T) {
+			f := newFakeSonarr(t, true, fakeSeason{Number: 0, Episodes: 1}, fakeSeason{Number: 2, Episodes: 2}, fakeSeason{Number: 4, Episodes: 3})
+			f.monitored = false
+			for i, days := range []int{-10, -95, -85, -1, 1} {
+				f.episodes[i].AirDate = now.AddDate(0, 0, days).Format(time.DateOnly)
+			}
+			result := f.submit(t, nil, map[string]any{"monitor": tc.policy})
+			var monitored []int
+			for _, e := range f.episodes {
+				if e.Monitored {
+					monitored = append(monitored, e.ID)
+				}
+			}
+			if result.ExternalStatus != "existing" || !f.monitored || !slices.Equal(monitored, tc.want) {
+				t.Fatalf("got %+v monitored %v, want %v", result, monitored, tc.want)
+			}
+			var searched []int
+			for _, cmd := range f.commands {
+				if cmd["name"] != "EpisodeSearch" {
+					t.Fatalf("broad search %v", cmd)
+				}
+				searched = append(searched, episodeIDs(cmd)...)
+			}
+			if !slices.Equal(searched, tc.search) {
+				t.Fatalf("search %v want %v", searched, tc.search)
+			}
+		})
 	}
 }
 
@@ -484,6 +563,37 @@ func TestSubmitSeriesWithUnknownSeasonsFails(t *testing.T) {
 		if f.posted != nil || len(f.puts) != 0 {
 			t.Fatalf("exists=%v: series changed despite the error", exists)
 		}
+	}
+}
+
+func TestSubmitSeriesRejectsPartiallyKnownSeasons(t *testing.T) {
+	for _, exists := range []bool{false, true} {
+		f := newFakeSonarr(t, exists, fakeSeason{Number: 1, Episodes: 5})
+		server := httptest.NewServer(sonarrV4(f.ServeHTTP))
+		_, err := f.submitWith(server, Request{Seasons: []int{1, 2}}, nil)
+		server.Close()
+		if err == nil || f.posted != nil || len(f.puts)+len(f.monitorCalls)+len(f.commands) != 0 {
+			t.Fatalf("exists=%v: partial season selection changed monitoring or was accepted: %v", exists, err)
+		}
+	}
+}
+
+func TestCheckSeriesStatusRequiresEntireSelection(t *testing.T) {
+	f := newFakeSonarr(t, true, fakeSeason{Number: 1, Monitored: true, Episodes: 1, Files: 1, FirstAired: "2024-01-01"})
+	for _, req := range []Request{
+		{Seasons: []int{1, 2}},
+		{Seasons: []int{1}, SeasonDetails: []SeasonDetail{{Number: 1, FirstAirDate: "2024-01-01", EpisodeCount: 2}}},
+	} {
+		if got := checkRequest(t, f, req); got.Status != StatusQueued {
+			t.Fatalf("only one of the requested episodes is known: %+v", got)
+		}
+		f.seasons = append(f.seasons, fakeSeason{Number: 2, Monitored: true, Episodes: 1, Files: 1, FirstAired: "2024-01-08"})
+		f.resetEpisodes()
+		if got := checkRequest(t, f, req); got.Status != StatusCompleted {
+			t.Fatalf("entire selection was imported: %+v", got)
+		}
+		f.seasons = f.seasons[:1]
+		f.resetEpisodes()
 	}
 }
 
@@ -870,8 +980,8 @@ func TestSubmitSeriesMatchesPremiere(t *testing.T) {
 			f.submitRequest(t, Request{Seasons: []int{2}, SeasonDetails: []SeasonDetail{
 				{Number: 2, FirstAirDate: "2024-01-10", EpisodeCount: 2},
 			}}, nil)
-			if got := f.searchedSeasons(); !slices.Equal(got, []int{tc.want}) {
-				t.Fatalf("searched seasons = %v, want [%d]", got, tc.want)
+			if !f.seasonMonitored()[tc.want] || len(f.puts) != 1 {
+				t.Fatalf("monitored seasons = %v, want %d", f.seasonMonitored(), tc.want)
 			}
 		})
 	}
@@ -914,5 +1024,297 @@ func TestCheckSeriesStatusDetectsUnmonitoredSplit(t *testing.T) {
 	f.resetEpisodes()
 	if got := checkRequest(t, f, tmdbSeasonOne); got.Status != StatusFailed {
 		t.Fatalf("status = %+v, want a failed target an admin can retry", got)
+	}
+}
+
+func TestRecoverSeriesVerifiesEpisodeMonitoring(t *testing.T) {
+	f := newFakeSonarr(t, true, fakeSeason{Number: 1, Monitored: true, Episodes: 2, FirstAired: "2020-05-01"})
+	f.episodes[1].Monitored = false
+	server := httptest.NewServer(sonarrV4(f.ServeHTTP))
+	defer server.Close()
+	profile := 7
+	req := Request{MediaType: MediaTypeSeries, TVDBID: &f.tvdbID}
+	in := Instance{QualityProfileID: &profile, BaseURL: server.URL, APIKeyRef: "sonarr-key"}
+	for _, seasons := range [][]int{nil, {1}} {
+		req.Seasons = seasons
+		if id, err := RecoverOrder(t.Context(), req, in); err != nil || id != "" {
+			t.Fatalf("unmonitored episode was accepted: %q, %v", id, err)
+		}
+	}
+	req.Seasons = nil
+	in.Options = map[string]any{"monitor": "pilot"}
+	if id, err := RecoverOrder(t.Context(), req, in); err != nil || id != "24" {
+		t.Fatalf("pilot: %q, %v", id, err)
+	}
+	if len(f.puts)+len(f.monitorCalls)+len(f.commands) != 0 {
+		t.Fatal("recovery modified Sonarr")
+	}
+}
+
+func TestSeriesLostAddDoesNotSearchAgain(t *testing.T) {
+	f := newFakeSonarr(t, false, fakeSeason{Number: 1, Episodes: 2, FirstAired: "2020-05-01"})
+	server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v3/series" {
+			f.ServeHTTP(httptest.NewRecorder(), r)
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	result, err := f.submitWith(server, Request{Seasons: []int{1}}, nil)
+	if err != nil || result.ExternalID != "24" || result.ExternalStatus != "queued" || len(f.commands)+len(f.puts)+len(f.monitorCalls) != 0 {
+		t.Fatalf("recovered %+v %v, commands %v, edits %v %v", result, err, f.commands, f.puts, f.monitorCalls)
+	}
+}
+
+func TestRecoverWholeSeriesWaitsForMonitoring(t *testing.T) {
+	for _, tc := range []struct {
+		name, monitorNewItems string
+		refreshPolls          int
+	}{
+		{"disabled new seasons", "none", 0}, {"refresh pending", "all", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeSonarr(t, true, fakeSeason{Number: 1, Monitored: true, Episodes: 1, FirstAired: "2020-05-01"})
+			f.monitorNewItems, f.refreshPolls = tc.monitorNewItems, tc.refreshPolls
+			server := httptest.NewServer(sonarrV4(f.ServeHTTP))
+			defer server.Close()
+			profile := 7
+			in := Instance{QualityProfileID: &profile, BaseURL: server.URL, APIKeyRef: "sonarr-key", Options: map[string]any{"monitor": "future"}}
+			if id, err := RecoverOrder(t.Context(), Request{MediaType: MediaTypeSeries, TVDBID: &f.tvdbID}, in); err != nil || id != "" {
+				t.Fatalf("incomplete order accepted: %q, %v", id, err)
+			}
+		})
+	}
+}
+
+func TestSeriesConcurrentSeasonAdd(t *testing.T) {
+	const duplicate = `[{"propertyName":"TvdbId","errorCode":"SeriesExistsValidator","attemptedValue":121361}]`
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		reuse  bool
+	}{
+		{"duplicate series", 400, duplicate, true},
+		{"uncertain response", 502, duplicate, false},
+		{"different validation error", 400, `[{"errorCode":"RootFolderExistsValidator"}]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeSonarr(t, false, fakeSeason{Number: 1, Monitored: true, Episodes: 2, FirstAired: "2020-05-01"}, fakeSeason{Number: 2, Episodes: 2, FirstAired: "2021-05-01"}, fakeSeason{Number: 3, Episodes: 2, FirstAired: "2022-05-01"})
+			var lookups atomic.Int32
+			server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+				// The series is still invisible on the first read after the POST.
+				if tc.reuse && r.Method == http.MethodGet && r.URL.Path == "/api/v3/series" && lookups.Add(1) == 2 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				if r.Method == http.MethodPost && r.URL.Path == "/api/v3/series" {
+					// Season 1 won a simultaneous add. Its refresh is still running.
+					f.mu.Lock()
+					f.seriesID = 24
+					f.resetEpisodes()
+					f.refreshPolls = 1
+					f.mu.Unlock()
+					http.Error(w, tc.body, tc.status)
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			result, err := f.submitWith(server, Request{Seasons: []int{2}}, nil)
+			if !tc.reuse {
+				if err == nil || len(f.commands)+len(f.puts)+len(f.monitorCalls) != 0 {
+					t.Fatalf("expected read-only failure: %v, commands %v, edits %v %v", err, f.commands, f.puts, f.monitorCalls)
+				}
+				return
+			}
+			if err != nil || result.ExternalID != "24" || result.ExternalStatus != EntryReused ||
+				!maps.Equal(f.seasonMonitored(), map[int]bool{1: true, 2: true, 3: false}) ||
+				len(f.commands) != 1 || !slices.Equal(episodeIDs(f.commands[0]), []int{103, 104}) {
+				t.Fatalf("recovered %+v %v, commands %v, seasons %v", result, err, f.commands, f.seasonMonitored())
+			}
+		})
+	}
+}
+
+func TestSeriesLostDatedAddFinishesSetup(t *testing.T) {
+	for _, status := range []int{http.StatusBadGateway, http.StatusRequestTimeout, http.StatusTooManyRequests, 0} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			f := splitCour(t, false)
+			f.refreshPolls = 1
+			var lookups atomic.Int32
+			server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+				// The series is still invisible on the first read after the POST.
+				if status == 0 && r.Method == http.MethodGet && r.URL.Path == "/api/v3/series" && lookups.Add(1) == 2 {
+					_, _ = w.Write([]byte("[]"))
+					return
+				}
+				if r.Method == http.MethodPost && r.URL.Path == "/api/v3/series" {
+					f.ServeHTTP(httptest.NewRecorder(), r)
+					if status == 0 {
+						// Sonarr applied the add, but the reply stalls beyond the POST deadline.
+						<-r.Context().Done()
+						return
+					}
+					w.WriteHeader(status)
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			result, err := f.submitWithContext(ctx, server, tmdbSeasonOne, nil)
+			if ctx.Err() != nil || err != nil || result.ExternalID != "24" || f.posted["addOptions"].(map[string]any)["searchForMissingEpisodes"] != false ||
+				!maps.Equal(f.seasonMonitored(), map[int]bool{0: false, 1: true, 2: true, 3: false}) ||
+				len(f.commands) != 1 || f.commands[0]["name"] != "EpisodeSearch" || len(episodeIDs(f.commands[0])) != 24 {
+				t.Fatalf("recovered %+v %v, commands %v, seasons %v", result, err, f.commands, f.seasonMonitored())
+			}
+		})
+	}
+}
+
+func TestDatedAddNeverAppears(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		retry  bool
+	}{
+		{"duplicate", http.StatusBadRequest, true},
+		{"ambiguous", http.StatusTooManyRequests, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := splitCour(t, false)
+			var posts atomic.Int32
+			server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/api/v3/series" {
+					posts.Add(1)
+					http.Error(w, `[{"errorCode":"SeriesExistsValidator"}]`, tc.status)
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 1300*time.Millisecond)
+			defer cancel()
+			_, err := f.submitWithContext(ctx, server, tmdbSeasonOne, nil)
+			_, definitive := errors.AsType[*httpclient.StatusError](err)
+			if err == nil || definitive || errors.Is(err, ErrStillAdding) != tc.retry || ctx.Err() != nil || posts.Load() != 1 || len(f.puts)+len(f.monitorCalls)+len(f.commands) != 0 {
+				t.Fatalf("got %v with parent %v, posts %d, writes %v %v %v", err, ctx.Err(), posts.Load(), f.puts, f.monitorCalls, f.commands)
+			}
+		})
+	}
+}
+
+func TestDatedSeriesSetupLeavesTimeToRetry(t *testing.T) {
+	for _, path := range []string{"/api/v3/series/24", "/api/v3/episode"} {
+		t.Run(path, func(t *testing.T) {
+			f := splitCour(t, false)
+			server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == path {
+					<-r.Context().Done()
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+			defer cancel()
+			_, err := f.submitWithContext(ctx, server, tmdbSeasonOne, nil)
+			if !errors.Is(err, ErrStillAdding) || ctx.Err() != nil || f.seriesID != 24 || len(f.puts)+len(f.monitorCalls)+len(f.commands) != 0 {
+				t.Fatalf("setup returned %v with parent %v, series %d, writes %v %v %v", err, ctx.Err(), f.seriesID, f.puts, f.monitorCalls, f.commands)
+			}
+		})
+	}
+}
+
+func TestReuseSeriesPolicyRestoresSeasonFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name, policy, status string
+		want                 []int
+		flags                map[int]bool
+	}{
+		{"future continuing", "future", "continuing", []int{103, 104}, map[int]bool{0: false, 1: true, 2: true}},
+		{"future upcoming", "future", "upcoming", []int{103, 104}, map[int]bool{0: false, 1: true, 2: true}},
+		{"future ended", "future", "ended", []int{103, 104}, map[int]bool{0: false, 1: true, 2: false}},
+		{"recent ended", "recent", "ended", []int{103, 104, 106}, map[int]bool{0: false, 1: true, 2: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeSonarr(t, true, fakeSeason{Number: 0, Episodes: 1}, fakeSeason{Number: 1, Episodes: 3, Files: 1}, fakeSeason{Number: 2, Episodes: 2})
+			f.status = tc.status
+			f.episodes[2].Monitored = true
+			for i, days := range []int{1, -120, -130, 8, -180, -1} {
+				f.episodes[i].AirDate = time.Now().UTC().AddDate(0, 0, days).Format(time.DateOnly)
+			}
+			f.submit(t, nil, map[string]any{"monitor": tc.policy})
+			var got []int
+			for _, ep := range f.episodes {
+				if ep.Monitored {
+					got = append(got, ep.ID)
+				}
+			}
+			if !maps.Equal(f.seasonMonitored(), tc.flags) || !slices.Equal(got, tc.want) {
+				t.Fatalf("season flags %v, monitored episodes %v", f.seasonMonitored(), got)
+			}
+			if tc.policy == "future" && len(f.commands) > 0 || tc.policy == "recent" && (len(f.commands) != 1 || !slices.Equal(episodeIDs(f.commands[0]), []int{106})) {
+				t.Fatalf("searches %v", f.commands)
+			}
+		})
+	}
+}
+
+func TestRecoverFutureWaitsForSeasonFlag(t *testing.T) {
+	f := newFakeSonarr(t, true, fakeSeason{Number: 1, Episodes: 2, FirstAired: "2000-01-01"})
+	f.status = "continuing"
+	server := httptest.NewServer(sonarrV4(f.ServeHTTP))
+	defer server.Close()
+	profile := 7
+	in := Instance{QualityProfileID: &profile, BaseURL: server.URL, APIKeyRef: "sonarr-key", Options: map[string]any{"monitor": "future"}}
+	if id, err := RecoverOrder(t.Context(), Request{MediaType: MediaTypeSeries, TVDBID: &f.tvdbID}, in); err != nil || id != "" {
+		t.Fatalf("unmonitored last season accepted: %q, %v", id, err)
+	}
+}
+
+func TestReuseInterruptedSeasonUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		applied, failRestore bool
+	}{
+		{"reply lost after update", true, false},
+		{"update not applied", false, false},
+		{"restore failed", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeSonarr(t, true, fakeSeason{Number: 1, Episodes: 3, FirstAired: "2000-01-01"})
+			f.episodes[1].Monitored = true
+			f.episodes[2].AirDate = time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly)
+			server := httptest.NewServer(sonarrV4(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut && r.URL.Path == "/api/v3/series/24" && !tc.failRestore {
+					if tc.applied {
+						f.ServeHTTP(httptest.NewRecorder(), r)
+					}
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				if r.URL.Path == "/api/v3/episode/monitor" && tc.failRestore {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				f.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			_, err := f.submitWith(server, Request{}, map[string]any{"monitor": "recent"})
+			if err == nil || len(f.commands) > 0 || !f.episodes[1].Monitored {
+				t.Fatalf("err %v, unexpected edits or search: %v, %v", err, f.episodes, f.commands)
+			}
+			if tc.failRestore && !errors.Is(err, ErrMonitoringRestore) {
+				t.Fatalf("restore failure: %v", err)
+			}
+			if !tc.failRestore && (f.episodes[0].Monitored || (!tc.applied && len(f.monitorCalls) > 0)) {
+				t.Fatalf("wrong compensation: %v %v", f.episodes, f.monitorCalls)
+			}
+		})
 	}
 }

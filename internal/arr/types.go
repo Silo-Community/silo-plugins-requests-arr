@@ -45,6 +45,7 @@ type Request struct {
 	// (TMDB): see SeasonDetail. Empty when the host sent none.
 	SeasonDetails []SeasonDetail
 	ExternalID    string // set by CheckStatus probes
+	VerifyTitle   bool   // verify the original title before trusting a saved provider ID
 }
 
 // SeasonDetail is one requested season as the host numbers it. Sonarr splits
@@ -59,6 +60,10 @@ type SeasonDetail struct {
 
 // Instance is one resolved arr connection: generic host fields plus the parsed plugin_config.
 type Instance struct {
+	// Require only settings explicitly selected by a requester or approver
+	// when adopting an existing title. Automatic requests keep its settings.
+	RequireProfile, RequireFolder bool
+
 	ID                    string
 	Kind                  string // "radarr" | "sonarr" (from config service_kind)
 	Enabled               bool
