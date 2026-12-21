@@ -8,15 +8,30 @@ import (
 	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr"
 )
 
+// Imported connections may contain both the original service option and
+// search_on_add. Preserve the original precedence, then store just the
+// common field in plans so an explicit action can override it.
+func connectionConfig(c *pluginv1.RouterConnection) map[string]any {
+	cfg := c.GetConfig().AsMap()
+	var key string
+	switch cfg["service_kind"] {
+	case "radarr":
+		key = "search_for_movie"
+	case "sonarr":
+		key = "search_for_missing_episodes"
+	}
+	if _, set := cfg[key]; key != "" && set {
+		cfg["search_on_add"] = arr.BoolOption(cfg, key, arr.BoolOption(cfg, "search_on_add", true))
+	}
+	return cfg
+}
+
 // instanceFromConnection parses a host-supplied RouterConnection into the
 // plugin-local arr.Instance. The host sends the API key as a resolved value in
 // ApiKey (mapped to APIKeyRef) and the per-instance plugin_config as a struct.
 // structpb decodes JSON numbers as float64, so numeric helpers narrow to int.
 func instanceFromConnection(c *pluginv1.RouterConnection) arr.Instance {
-	cfg := map[string]any{}
-	if c.GetConfig() != nil {
-		cfg = c.GetConfig().AsMap()
-	}
+	cfg := connectionConfig(c)
 	in := arr.Instance{
 		ID:                    c.GetId(),
 		BaseURL:               c.GetBaseUrl(),
@@ -26,8 +41,8 @@ func instanceFromConnection(c *pluginv1.RouterConnection) arr.Instance {
 		QualityProfileID:      getIntPtr(cfg, "quality_profile_id"),
 		Tags:                  getIntSlice(cfg, "tags"),
 		IsDefault:             getBool(cfg, "is_default"),
-		IsDefault4K:           getBool(cfg, "is_default_4k"),
-		Is4K:                  getBool(cfg, "is_4k"),
+		IsDefault4K:           getBool(cfg, "is_default_4k") || cfg["is_default_4k"] == "true",
+		Is4K:                  getBool(cfg, "is_4k") || cfg["is_4k"] == "true",
 		AnimeEnabled:          getBool(cfg, "anime_enabled"),
 		AnimeRootFolder:       getString(cfg, "anime_root_folder"),
 		AnimeQualityProfileID: getIntPtr(cfg, "anime_quality_profile_id"),
@@ -37,13 +52,13 @@ func instanceFromConnection(c *pluginv1.RouterConnection) arr.Instance {
 		Enabled: true,
 		Options: map[string]any{},
 	}
-	for _, k := range []string{"search_on_add", "minimum_availability", "series_type", "season_folder", "monitor", "metadata_language"} {
+	for _, k := range []string{"search_on_add", "search_for_cutoff_unmet", "minimum_availability", "series_type", "season_folder", "monitor", "metadata_language"} {
 		if v, ok := cfg[k]; ok {
 			in.Options[k] = v
 		}
 	}
-	if monitored, ok := cfg["monitored"].(bool); ok && in.Kind != "sonarr" {
-		in.Options["monitored"] = monitored
+	if _, ok := cfg["monitored"]; ok && in.Kind != "sonarr" {
+		in.Options["monitored"] = arr.BoolOption(cfg, "monitored", true)
 	}
 	return in
 }

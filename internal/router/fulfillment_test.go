@@ -79,13 +79,20 @@ func TestExecuteArrOrderWithFrozenSettings(t *testing.T) {
 				case "/api/v3/queue/details":
 					fmt.Fprint(w, "[]")
 				case "/api/v3/" + path + "/91":
-					fmt.Fprint(w, `{"id":91,"hasFile":false,"seasons":[{"seasonNumber":1,"monitored":true}]}`)
+					fmt.Fprintf(w, `{"id":91,"%sId":42,"hasFile":false,"seasons":[{"seasonNumber":1,"monitored":true}]}`, id)
 				default:
 					http.NotFound(w, r)
 				}
 			}))
 			defer srv.Close()
 			c := sibConn("selected", map[string]any{"service_kind": kind, "root_folder": "/regular", "quality_profile_id": 1, "anime_enabled": true, "anime_root_folder": "/anime", "anime_quality_profile_id": 3, "is_default": true})
+			alias, wire := "search_for_movie", "searchForMovie"
+			if kind == "sonarr" {
+				alias, wire = "search_for_missing_episodes", "searchForMissingEpisodes"
+				c.Config.Fields["search_for_cutoff_unmet"] = structpb.NewBoolValue(true)
+			}
+			c.Config.Fields[alias] = structpb.NewBoolValue(false)
+			c.Config.Fields["search_on_add"] = structpb.NewBoolValue(true)
 			c.BaseUrl = srv.URL
 			req := &pb.PlanRequest{Request: &pb.RequestDescriptor{MediaType: media, ExternalIds: map[string]string{id: "42"}, IsAnime: true}, Connections: []*pb.RouterConnection{c}, Actions: []*pb.FulfillmentAction{{Id: "order", VariantId: "standard"}}}
 			if kind == "sonarr" {
@@ -99,6 +106,7 @@ func TestExecuteArrOrderWithFrozenSettings(t *testing.T) {
 			}
 			c.ApiKey = "new-key"
 			c.Config.Fields["anime_root_folder"] = structpb.NewStringValue("/changed")
+			c.Config.Fields[alias] = structpb.NewBoolValue(true)
 			ops := []*pb.FulfillmentOperation{{OperationKey: "order1", TargetId: "target1", Job: plan.Jobs[0]}}
 			res, err := s.Submit(t.Context(), &pb.SubmitRequest{Request: req.Request, Connections: req.Connections, Operations: ops})
 			if err != nil || len(res.GetResults()) != 1 || res.Results[0].ExternalId != "91" || len(writes) != 1 {
@@ -109,6 +117,10 @@ func TestExecuteArrOrderWithFrozenSettings(t *testing.T) {
 				t.Fatalf("recovery %v, %v", st, err)
 			}
 			b := <-writes
+			options := b["addOptions"].(map[string]any)
+			if options[wire] != false || kind == "sonarr" && options["searchForCutoffUnmetEpisodes"] != true {
+				t.Fatalf("lost imported search preferences: %v", options)
+			}
 			if b["qualityProfileId"] != float64(3) || b["rootFolderPath"] != "/anime" {
 				t.Fatalf("wrong request %v", b)
 			}
@@ -138,7 +150,7 @@ func TestReuseMovieWithUnconfirmedSearch(t *testing.T) {
 		case "GET /api/v3/movie":
 			_, _ = fmt.Fprint(w, `[{"id":91,"tmdbId":42,"qualityProfileId":1,"monitored":true,"hasFile":false}]`)
 		case "GET /api/v3/movie/91":
-			_, _ = fmt.Fprint(w, `{"id":91,"hasFile":false}`)
+			_, _ = fmt.Fprint(w, `{"id":91,"tmdbId":42,"hasFile":false}`)
 		case "GET /api/v3/queue/details", "GET /api/v3/command":
 			_, _ = fmt.Fprint(w, "[]")
 		case "POST /api/v3/command":
@@ -190,12 +202,17 @@ func TestReuseMovieWithUnconfirmedSearch(t *testing.T) {
 
 func TestReuseUnmonitoredMovieKeepsConnectionPolicy(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "GET" || r.URL.Path != "/api/v3/movie" {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v3/movie":
+			fmt.Fprint(w, `[{"id":91,"tmdbId":42,"qualityProfileId":1,"monitored":false,"hasFile":false}]`)
+		case "GET /api/v3/queue/details":
+			fmt.Fprint(w, "[]")
+		case "GET /api/v3/movie/91":
+			fmt.Fprint(w, `{"id":91,"tmdbId":42,"monitored":false,"hasFile":false}`)
+		default:
 			t.Errorf("unexpected operation %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
-			return
 		}
-		_, _ = fmt.Fprint(w, `[{"id":91,"tmdbId":42,"qualityProfileId":1,"monitored":false,"hasFile":false}]`)
 	}))
 	defer srv.Close()
 	c := sibConn("films", map[string]any{"service_kind": "radarr", "root_folder": "/movies", "quality_profile_id": 1, "is_default": true, "monitored": false, "search_on_add": false})
@@ -213,9 +230,14 @@ func TestReuseUnmonitoredMovieKeepsConnectionPolicy(t *testing.T) {
 	}
 	c.Config.Fields["monitored"] = structpb.NewBoolValue(true)
 	c.Config.Fields["search_on_add"] = structpb.NewBoolValue(true)
-	res, err := s.Submit(t.Context(), &pb.SubmitRequest{Request: d, Connections: cs, Operations: []*pb.FulfillmentOperation{{TargetId: "t1", OperationKey: "k1", Job: plan.Jobs[0]}}})
+	ops := []*pb.FulfillmentOperation{{TargetId: "t1", OperationKey: "k1", Job: plan.Jobs[0]}}
+	res, err := s.Submit(t.Context(), &pb.SubmitRequest{Request: d, Connections: cs, Operations: ops})
 	if err != nil || len(res.GetResults()) != 1 || res.Results[0].Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ALREADY_PRESENT || res.Results[0].ExternalId != "91" {
 		t.Fatalf("submit: %v, %v", res, err)
+	}
+	recovered, err := s.GetStatus(t.Context(), &pb.GetStatusRequest{Request: d, Connections: cs, Operations: ops})
+	if err != nil || len(recovered.GetResults()) != 1 || recovered.Results[0].ExternalId != "91" {
+		t.Fatalf("lost unmonitored movie: %v, %v", recovered, err)
 	}
 }
 

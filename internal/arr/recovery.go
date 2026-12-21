@@ -12,11 +12,31 @@ import (
 
 var ErrChoiceConflict = errors.New("existing title has different request settings")
 
+// A conflicting record after a lost or empty add response may belong to
+// another request. Only a definite refusal lets us reject our own order.
+func conflictingAdd(kind string, postErr error) (FulfillmentResult, error) {
+	if status, ok := errors.AsType[*httpclient.StatusError](postErr); ok && status.StatusCode >= 400 && status.StatusCode < 500 && !TemporaryServiceError(postErr) {
+		return FulfillmentResult{}, ErrChoiceConflict
+	}
+	return AcceptedWithoutResponse(kind), ErrChoiceConflict
+}
+
 func (in Instance) matchesChoices(profile int, folder string) bool {
 	if in.RequireProfile && (in.QualityProfileID == nil || *in.QualityProfileID != profile) {
 		return false
 	}
 	return !in.RequireFolder || (folder != "" && strings.TrimRight(folder, "/\\") == strings.TrimRight(in.RootFolder, "/\\"))
+}
+
+// Automatic requests can adopt an existing title with its current profile.
+// After an add, only the submitted profile can identify the resulting order.
+func (in Instance) forRecovery() Instance {
+	in.RequireProfile = true
+	return in
+}
+
+func movieMonitoringConfirmed(m managedMovie, in Instance) bool {
+	return m.Monitored || !BoolOption(in.Options, "monitored", true)
 }
 
 // RecoverOrder looks up a lost submission without updating monitoring or
@@ -26,11 +46,15 @@ func RecoverOrder(ctx context.Context, r Request, in Instance) (string, error) {
 	if in.QualityProfileID == nil {
 		return "", nil
 	}
+	in = in.forRecovery()
 	switch r.MediaType {
 	case MediaTypeMovie:
 		m, found, err := NewRadarrClient(nil).findMovieByTMDBID(ctx, client, r.TMDBID)
-		if err != nil || !found || m.QualityProfileID != *in.QualityProfileID || !m.Monitored || !in.matchesChoices(m.QualityProfileID, m.RootFolderPath) {
+		if err != nil || !found || !in.matchesChoices(m.QualityProfileID, m.RootFolderPath) {
 			return "", err
+		}
+		if !movieMonitoringConfirmed(m, in) {
+			return "", nil
 		}
 		return strconv.Itoa(m.ID), nil
 	case MediaTypeSeries:
@@ -38,7 +62,7 @@ func RecoverOrder(ctx context.Context, r Request, in Instance) (string, error) {
 			return "", nil
 		}
 		s, found, err := NewSonarrClient(nil).findSeriesByTVDBID(ctx, client, *r.TVDBID)
-		if err != nil || !found || s.QualityProfileID != *in.QualityProfileID || !in.matchesChoices(s.QualityProfileID, s.RootFolderPath) {
+		if err != nil || !found || !in.matchesChoices(s.QualityProfileID, s.RootFolderPath) {
 			return "", err
 		}
 		if ok, err := seriesMonitoringConfirmed(ctx, client, s, r, in); !ok || err != nil {

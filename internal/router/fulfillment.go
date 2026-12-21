@@ -5,22 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr"
 	pb "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/fulfillment"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 )
-
-func offer(in arr.Instance) *pb.FulfillmentVariant {
-	if in.Is4K {
-		return &pb.FulfillmentVariant{Id: "uhd", Label: "4K", Is_4K: true, IsDefault: true}
-	}
-	return &pb.FulfillmentVariant{Id: "standard", Label: "Standard", IsDefault: true}
-}
 
 func routeFields(kind string) []*pb.AdminFormField {
 	fields := []*pb.AdminFormField{}
@@ -35,6 +33,7 @@ func routeFields(kind string) []*pb.AdminFormField {
 	selectField("quality_profile_id", "Quality profile")
 	fields = append(fields, &pb.AdminFormField{Key: "tags", Label: "Tags", Control: pb.AdminFormControl_ADMIN_FORM_CONTROL_MULTI_SELECT, DynamicOptions: true}, &pb.AdminFormField{Key: "search_on_add", Label: "Search on add", Control: pb.AdminFormControl_ADMIN_FORM_CONTROL_SWITCH})
 	if kind == "sonarr" {
+		fields = append(fields, &pb.AdminFormField{Key: "search_for_cutoff_unmet", Label: "Search for quality upgrades on add", Control: pb.AdminFormControl_ADMIN_FORM_CONTROL_SWITCH})
 		selectField("series_type", "Series type", "standard", "anime", "daily")
 		selectField("monitor", "Monitor", "all", "future", "recent", "lastSeason", "firstSeason", "pilot")
 		selectField("metadata_language", "Metadata language")
@@ -46,7 +45,7 @@ func routeFields(kind string) []*pb.AdminFormField {
 }
 
 func (s *Server) DescribeConnection(ctx context.Context, req *pb.DescribeConnectionRequest) (*pb.DescribeConnectionResponse, error) {
-	in := instanceFromConnection(req.GetConnection())
+	in := planningInstance(req.GetConnection())
 	d := &pb.DescribeConnectionResponse{SupportsDelegation: true, Revision: "1"}
 	if req.GetProbe() {
 		ctx, cancel := context.WithTimeout(ctx, validateDetectTimeout)
@@ -79,8 +78,21 @@ func (s *Server) DescribeConnection(ctx context.Context, req *pb.DescribeConnect
 	if d.DisplayName == "" {
 		d.DisplayName = arr.KindLabel(in.Kind)
 	}
+	v := offer(in, req.Host != nil)
+	if req.Host != nil {
+		if fulfillment.CheckEvidence(req.Host, v.Attributes) != nil {
+			d.Diagnostics = []*pb.FulfillmentDiagnostic{{Code: "evidence", Message: "This host cannot verify the requested video resolution."}}
+			return d, nil
+		}
+		d.FieldRoles = map[string]string{"quality_profile_id": fulfillment.FieldRoleProfile, "root_folder": fulfillment.FieldRoleFolder}
+	}
+	if a := req.Action; a != nil && (!matchesAction(req.Host, a, v) ||
+		a.ConnectionId != "" && a.ConnectionId != in.ID || req.MediaType != "" && req.MediaType != d.MediaTypes[0]) {
+		d.Diagnostics = []*pb.FulfillmentDiagnostic{{Code: "destination", Message: "Review the selected destination and version."}}
+		return d, nil
+	}
 	d.ConnectionTypes = []string{in.Kind}
-	d.Variants = []*pb.FulfillmentVariant{offer(in)}
+	d.Variants = []*pb.FulfillmentVariant{v}
 	d.RouteFields = routeFields(in.Kind)
 	describeRequestFields(ctx, req, in, d)
 	return d, nil
@@ -119,17 +131,18 @@ func positiveID(value any) bool {
 }
 
 func (*Server) ValidateDestination(ctx context.Context, req *pb.ValidateDestinationRequest) (*pb.ValidateDestinationResponse, error) {
-	in := instanceFromConnection(req.GetConnection())
+	in := planningInstance(req.GetConnection())
 	a := req.GetAction()
 	v := &pb.ValidateDestinationResponse{FieldErrors: map[string]string{}}
 	if (req.GetMediaType() != "movie" && req.GetMediaType() != "series") || kindForMediaType(arr.MediaType(req.GetMediaType())) != in.Kind || a.GetConnectionId() != "" && a.GetConnectionId() != in.ID {
 		v.FieldErrors["connection_id"] = "Choose a matching destination."
 		return v, nil
 	}
-	if a.GetVariantId() != "" && a.GetVariantId() != offer(in).Id {
+	if !matchesAction(req.Host, a, offer(in, req.Host != nil)) {
 		v.FieldErrors["variant_id"] = "This instance does not provide that version."
+		return v, nil
 	}
-	cfg := req.GetConnection().GetConfig().AsMap()
+	cfg := connectionConfig(req.GetConnection())
 	overrides := a.GetOverrides().AsMap()
 	settings := map[string]any{}
 	// Monitoring belongs to the connection; actions cannot override it.
@@ -180,7 +193,7 @@ func destination(r arr.Request, a *pb.FulfillmentAction, cs []*pb.RouterConnecti
 		id = matches[0].Instance.ID
 	}
 	for _, c := range cs {
-		if c.Id == id {
+		if c.GetId() == id {
 			return c
 		}
 	}
@@ -189,10 +202,18 @@ func destination(r arr.Request, a *pb.FulfillmentAction, cs []*pb.RouterConnecti
 
 // Preserve the standard anime preset while letting an explicit route's
 // overrides win. Resolve all settings before Silo freezes the order.
-func preset(c *pb.RouterConnection, a *pb.FulfillmentAction, r arr.Request, standard bool) *pb.RouterConnection {
+func preset(c *pb.RouterConnection, a *pb.FulfillmentAction, r arr.Request, standard, negotiated bool) *pb.RouterConnection {
 	in := instanceFromConnection(c)
-	if !r.IsAnime || !in.AnimeEnabled || !standard && a.GetConnectionId() != "" {
+	if !r.IsAnime || !standard && a.GetConnectionId() != "" {
 		return c
+	}
+	if !in.AnimeEnabled {
+		// Standard previously provided Sonarr's numbering rule as a route
+		// override. With results.v1 the provider owns that choice.
+		if !negotiated || !standard || in.Kind != "sonarr" {
+			return c
+		}
+		in.AnimeRootFolder, in.AnimeQualityProfileID, in.AnimeTags = "", nil, nil
 	}
 	resolved := arr.ResolveInstance(arr.PlannedTarget{Instance: in, IsAnime: true})
 	cfg := c.Config.AsMap()
@@ -214,7 +235,10 @@ func (s *Server) Plan(ctx context.Context, req *pb.PlanRequest) (*pb.PlanRespons
 	p := &pb.PlanResponse{}
 	r := descriptorToRequest(req.GetRequest())
 	seen := map[string]bool{}
-	for _, a := range req.GetActions() {
+	// An optional alias must never displace a required copy on the same service.
+	actions := slices.Clone(req.GetActions())
+	sort.SliceStable(actions, func(i, j int) bool { return actions[i].GetRequired() && !actions[j].GetRequired() })
+	for _, a := range actions {
 		omit := func(code, msg string) {
 			p.Omissions = append(p.Omissions, &pb.FulfillmentOmission{ActionId: a.GetId(), Reason: &pb.FulfillmentDiagnostic{Code: code, Message: msg}})
 		}
@@ -223,7 +247,7 @@ func (s *Server) Plan(ctx context.Context, req *pb.PlanRequest) (*pb.PlanRespons
 			omit("connection", "Choose a matching destination.")
 			continue
 		}
-		if r.MediaType == arr.MediaTypeSeries && (r.TVDBID == nil || *r.TVDBID <= 0) || r.MediaType == arr.MediaTypeMovie && r.TMDBID <= 0 {
+		if !validTitle(r) {
 			omit("missing_id", "A required external ID is missing.")
 			continue
 		}
@@ -231,7 +255,7 @@ func (s *Server) Plan(ctx context.Context, req *pb.PlanRequest) (*pb.PlanRespons
 			omit("scope", "Choose valid season numbers.")
 			continue
 		}
-		v, err := s.ValidateDestination(ctx, &pb.ValidateDestinationRequest{MediaType: string(r.MediaType), Connection: preset(c, a, r, req.GetSource() == "standard"), Action: a})
+		v, err := s.ValidateDestination(ctx, &pb.ValidateDestinationRequest{MediaType: string(r.MediaType), Connection: preset(c, a, r, req.GetSource() == "standard", req.Host != nil), Action: a, Host: req.Host})
 		if err != nil {
 			return nil, err
 		}
@@ -240,34 +264,42 @@ func (s *Server) Plan(ctx context.Context, req *pb.PlanRequest) (*pb.PlanRespons
 			continue
 		}
 		if len(v.FieldErrors) > 0 {
-			for _, msg := range v.FieldErrors {
-				omit("destination", msg)
-				break
-			}
+			first := slices.Sorted(maps.Keys(v.FieldErrors))[0]
+			omit("destination", v.FieldErrors[first])
 			continue
 		}
-		endpoint := strings.TrimRight(c.BaseUrl, "/")
-		if endpoint == "" {
-			endpoint = c.Id
-		}
+		endpoint := destinationAddress(c)
 		if seen[endpoint] {
 			omit("duplicate", "Choose a different instance for the extra copy.")
 			continue
 		}
 		seen[endpoint] = true
-		variant := offer(instanceFromConnection(c))
-		p.Jobs = append(p.Jobs, &pb.FulfillmentJob{Key: c.Id, ConnectionId: c.Id, ActionIds: []string{a.Id}, VariantId: variant.Id, Label: variant.Label, Settings: v.Settings})
+		variant := offer(planningInstance(c), req.Host != nil)
+		job := fulfillment.SingleJob(a, variant)
+		job.Key, job.ConnectionId, job.Settings = c.Id, c.Id, v.Settings
+		if req.Host != nil {
+			job.Key = orderKey(c, r, variant.Id)
+		}
+		p.Jobs = append(p.Jobs, job)
 	}
 	return p, nil
 }
 
-func operationInstance(cs []*pb.RouterConnection, j *pb.FulfillmentJob, r arr.Request) (arr.Instance, bool) {
+func operationInstance(cs []*pb.RouterConnection, j *pb.FulfillmentJob, r arr.Request, polling bool) (arr.Instance, bool) {
+	if !validTitle(r) {
+		return arr.Instance{}, false
+	}
 	for _, c := range cs {
-		if c.Id == "" || c.Id != j.GetConnectionId() {
+		if c.GetId() == "" || c.Id != j.GetConnectionId() {
 			continue
 		}
-		current := instanceFromConnection(c)
-		if current.Kind != kindForMediaType(r.MediaType) || offer(current).Id != j.GetVariantId() {
+		current := planningInstance(c)
+		if polling {
+			// An edit to the tier affects new submissions. Keep checking
+			// accepted orders against the result in their saved plan.
+			current.Is4K = j.GetVariantId() == "uhd"
+		}
+		if current.Kind != kindForMediaType(r.MediaType) || !matchesJob(c, current, j, r) {
 			break
 		}
 		// Read credentials from the selected connection and settings only from
@@ -279,18 +311,25 @@ func operationInstance(cs []*pb.RouterConnection, j *pb.FulfillmentJob, r arr.Re
 			in.RequireProfile = !j.Settings.GetFields()["locked_profile"].GetBoolValue()
 			in.RequireFolder = !j.Settings.GetFields()["locked_folder"].GetBoolValue()
 		}
-		return in, in.QualityProfileID != nil && *in.QualityProfileID > 0 && in.RootFolder != ""
+		return in, positiveID(j.GetSettings().AsMap()["quality_profile_id"]) && strings.TrimSpace(in.RootFolder) != ""
 	}
 	return arr.Instance{}, false
 }
 
 func (*Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitResponse, error) {
+	if req.GetHost() != nil || req.GetAcceptsNoWrite() || slices.ContainsFunc(req.GetOperations(), func(op *pb.FulfillmentOperation) bool {
+		return fulfillment.UsesResults(op.GetJob())
+	}) {
+		if err := fulfillment.ValidateSubmission(req); err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+	}
 	r := descriptorToRequest(req.GetRequest())
 	out := &pb.SubmitResponse{}
 	for _, op := range req.GetOperations() {
 		result := &pb.FulfillmentResult{TargetId: op.GetTargetId()}
 		out.Results = append(out.Results, result)
-		in, ok := operationInstance(req.GetConnections(), op.GetJob(), r)
+		in, ok := operationInstance(req.GetConnections(), op.GetJob(), r, false)
 		if !ok || op.GetOperationKey() == "" || op.GetTargetId() == "" || op.GetExternalId() != "" {
 			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED
 			result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "invalid", Message: "Review the selected instance and settings."}
@@ -312,11 +351,26 @@ func (*Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitRes
 		}
 		response, err := submit(ctx, r, in)
 		switch {
+		case err != nil && response.ExternalID != "":
+			// Sonarr added the series or updated its monitoring before setup failed.
+			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ACCEPTED
+			result.ExternalId, result.Status = response.ExternalID, "failed"
+			result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "setup", Message: seriesSetupFailed}
+		case err != nil && response.ExternalStatus != "":
+			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_UNCERTAIN
+			result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "uncertain", Message: "Could not confirm the order."}
+		case errors.Is(err, arr.ErrPreflight):
+			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED
+			result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "preflight", Message: "Could not verify the requested title and settings."}
+			if arr.TemporaryServiceError(err) {
+				result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_RETRYABLE
+				result.Diagnostic.Retryable = true
+			}
 		case errors.Is(err, arr.ErrChoiceConflict):
 			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED
 			result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "choices", Message: "The existing title uses a different quality profile or library folder."}
 		case errors.Is(err, arr.ErrMonitoringRestore):
-			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED
+			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_UNCERTAIN
 			result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "monitoring", Message: "Check episode monitoring in Sonarr before retrying."}
 		case errors.Is(err, arr.ErrStillAdding):
 			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_RETRYABLE
@@ -324,7 +378,7 @@ func (*Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitRes
 		case err != nil || response.ExternalID == "":
 			result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_UNCERTAIN
 			result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "uncertain", Message: "Could not confirm the order."}
-			if se, ok := errors.AsType[*httpclient.StatusError](err); ok && se.StatusCode >= 400 && se.StatusCode < 500 && se.StatusCode != 409 && se.StatusCode != 408 {
+			if se, ok := errors.AsType[*httpclient.StatusError](err); ok && se.StatusCode >= 400 && se.StatusCode < 500 && se.StatusCode != http.StatusConflict && !arr.TemporaryServiceError(err) {
 				result.Outcome = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED
 				result.Diagnostic = &pb.FulfillmentDiagnostic{Code: "rejected", Message: "The service rejected this order."}
 			}
@@ -347,10 +401,11 @@ func (*Server) GetStatus(ctx context.Context, req *pb.GetStatusRequest) (*pb.Get
 	out := &pb.GetStatusResponse{}
 	for _, op := range req.GetOperations() {
 		r := descriptorToRequest(req.GetRequest())
-		in, ok := operationInstance(req.GetConnections(), op.GetJob(), r)
-		if !ok {
+		in, ok := operationInstance(req.GetConnections(), op.GetJob(), r, true)
+		if !ok || op.GetTargetId() == "" || op.GetExternalId() != "" && !positiveID(op.ExternalId) {
 			continue
 		}
+		r.VerifyTitle = true
 		r.ExternalID = op.ExternalId
 		var err error
 		if r.ExternalID == "" {

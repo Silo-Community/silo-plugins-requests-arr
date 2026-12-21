@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"slices"
 	"testing"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/fulfillment"
 	publicmanifest "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
 
 	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr"
@@ -65,6 +67,43 @@ func TestEmbeddedManifestLoads(t *testing.T) {
 	if len(m.GetCapabilities()) != 1 || m.GetCapabilities()[0].GetType() != "request_router.v1" {
 		t.Fatalf("expected one request_router.v1 capability, got %+v", m.GetCapabilities())
 	}
+	if !fulfillment.SupportsResults(m.GetCapabilities()[0].GetRequestRouter().GetFulfillment()) {
+		t.Fatal("the installed request router must advertise results.v1")
+	}
+}
+
+func TestManifestPreservesServiceOptions(t *testing.T) {
+	m, err := publicmanifest.LoadWithChecksum(manifestJSON, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := m.GetCapabilities()[0].GetConfigSchema()[0]
+	var schema struct {
+		Properties map[string]struct{ Type string }
+	}
+	if err := json.Unmarshal([]byte(cfg.GetJsonSchema()), &schema); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		key, kind string
+		initial   bool
+	}{
+		{"monitored", "radarr", true},
+		{"search_for_cutoff_unmet", "sonarr", false},
+	} {
+		var field *pluginv1.AdminFormField
+		for _, f := range cfg.GetAdminForm().GetFields() {
+			if f.Key == tc.key {
+				field = f
+			}
+		}
+		conditions := field.GetShowWhen()
+		if schema.Properties[tc.key].Type != "boolean" || field.GetControl() != pluginv1.AdminFormControl_ADMIN_FORM_CONTROL_SWITCH ||
+			field.GetDefaultValue() == nil || field.DefaultValue.AsInterface() != tc.initial ||
+			len(conditions) != 1 || conditions[0].Field != "service_kind" || !slices.Equal(conditions[0].Equals, []string{tc.kind}) {
+			t.Errorf("%s editor setting %q is missing or inconsistent: %v", tc.kind, tc.key, field)
+		}
+	}
 }
 
 // The monitor select must offer exactly the policies the plugin accepts, and
@@ -104,9 +143,6 @@ func TestManifestDeclaresSeasonSupport(t *testing.T) {
 	m, err := publicmanifest.LoadWithChecksum(manifestJSON, version)
 	if err != nil {
 		t.Fatalf("LoadWithChecksum: %v", err)
-	}
-	if m.GetCapabilities()[0].GetRequestRouter().GetFulfillment().GetRevision() != 1 {
-		t.Fatal("missing fulfillment protocol")
 	}
 	if !m.GetCapabilities()[0].GetRequestRouter().GetSupportsSeasons() {
 		t.Fatalf("request_router.supports_seasons = false, want true")

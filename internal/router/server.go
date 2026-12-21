@@ -79,6 +79,8 @@ func kindForMediaType(mt arr.MediaType) string {
 	return "radarr"
 }
 
+const seriesSetupFailed = "Sonarr saved changes to this series. Check its settings, monitoring and search."
+
 // Fulfill routes the request onto configured instances and submits one target
 // per requested quality that has a matching default instance.
 func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pluginv1.FulfillResponse, error) {
@@ -105,7 +107,7 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 	for _, pt := range planned {
 		resolved := arr.ResolveInstance(pt)
 		result, err := submit(ctx, r, resolved)
-		if errors.Is(err, arr.ErrStillAdding) {
+		if errors.Is(err, arr.ErrStillAdding) && result.ExternalID == "" {
 			pending = err
 		}
 		t := &pluginv1.FulfillmentTarget{
@@ -115,6 +117,10 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 		if err != nil {
 			t.Status = string(arr.StatusFailed)
 			t.Message = err.Error()
+			if result.ExternalID != "" {
+				queued = true
+				t.ExternalId, t.Message = result.ExternalID, seriesSetupFailed
+			}
 		} else {
 			queued = true
 			t.Status = string(arr.StatusQueued)
@@ -147,6 +153,7 @@ func submit(ctx context.Context, r arr.Request, in arr.Instance) (arr.Fulfillmen
 // skipped so one unreachable instance does not blank the whole response.
 func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusRequest) (*pluginv1.CheckStatusResponse, error) {
 	r := descriptorToRequest(req.GetRequest())
+	r.VerifyTitle = validTitle(r)
 	byID := make(map[string]arr.Instance, len(req.GetConnections()))
 	for _, c := range req.GetConnections() {
 		in := instanceFromConnection(c)

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -62,6 +61,9 @@ func firstAired(d SeasonDetail) (time.Time, bool) {
 type seasonSelection struct {
 	whole   []int
 	partial map[int]bool
+	// Sonarr may still be listing later episodes of a dated season.
+	// Monitor the known episodes but keep the request open.
+	incomplete bool
 	// A policy can monitor future additions to a season without selecting
 	// every episode. Values are the episodes to restore if its flag turns on.
 	future map[int][]episodeResource
@@ -99,6 +101,9 @@ func matchSeasons(episodes []episodeResource, req Request) seasonSelection {
 			continue
 		}
 		count := min(req.SeasonDetails[i].EpisodeCount, len(aired)-start)
+		if count < req.SeasonDetails[i].EpisodeCount {
+			out.incomplete = true
+		}
 		for _, e := range aired[start : start+count] {
 			if matched[e.SeasonNumber] == nil {
 				matched[e.SeasonNumber] = make(map[int]bool)
@@ -175,7 +180,7 @@ func (c *SonarrClient) waitForSeriesID(ctx context.Context, client *httpclient.C
 	defer stop()
 	for {
 		series, found, err := c.findSeriesByTVDBID(waitCtx, client, tvdbID)
-		if found || err != nil && !temporarySonarrError(err) {
+		if found || err != nil && !TemporaryServiceError(err) {
 			return series, found
 		}
 		select {
@@ -201,7 +206,7 @@ func (c *SonarrClient) waitUntilAdded(ctx context.Context, client *httpclient.Cl
 		if err == nil && series.ID == seriesID && series.AddOptions == nil {
 			return series.Seasons, nil
 		}
-		if err != nil && waitCtx.Err() == nil && !temporarySonarrError(err) {
+		if err != nil && waitCtx.Err() == nil && !TemporaryServiceError(err) {
 			return nil, err
 		}
 		select {
@@ -213,14 +218,4 @@ func (c *SonarrClient) waitUntilAdded(ctx context.Context, client *httpclient.Cl
 		case <-time.After(poll):
 		}
 	}
-}
-
-// Retrying a read is safe even if Sonarr received the first one.
-func temporarySonarrError(err error) bool {
-	var status *httpclient.StatusError
-	if errors.As(err, &status) {
-		return status.StatusCode == http.StatusRequestTimeout || status.StatusCode == http.StatusTooManyRequests || status.StatusCode >= 500
-	}
-	var transport *url.Error
-	return errors.As(err, &transport)
 }

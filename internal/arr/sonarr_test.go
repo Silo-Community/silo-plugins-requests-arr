@@ -148,7 +148,7 @@ func TestSubmitSeriesRecoversWhenConcurrentAddWins(t *testing.T) {
 					w.Write([]byte(`[]`))
 					return
 				}
-				_, _ = w.Write([]byte(`[{"id":24,"tvdbId":121361,"monitored":true}]`))
+				_, _ = w.Write([]byte(`[{"id":24,"tvdbId":121361,"monitored":true,"qualityProfileId":3}]`))
 				return
 			}
 			http.Error(w, "already added", http.StatusBadRequest)
@@ -234,7 +234,7 @@ func TestSubmitSeriesRecoversFromEmptyAddResponse(t *testing.T) {
 					w.Write([]byte(`[]`))
 					return
 				}
-				w.Write([]byte(`[{"id":77,"tvdbId":121361,"title":"Game of Thrones"}]`))
+				w.Write([]byte(`[{"id":77,"tvdbId":121361,"title":"Game of Thrones","monitored":true,"qualityProfileId":3}]`))
 				return
 			}
 		default:

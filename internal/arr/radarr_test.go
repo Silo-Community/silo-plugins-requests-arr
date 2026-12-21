@@ -141,7 +141,7 @@ func TestSubmitMovieRecoversWhenConcurrentAddWins(t *testing.T) {
 					w.Write([]byte(`[]`))
 					return
 				}
-				w.Write([]byte(`[{"id":42,"tmdbId":550}]`))
+				w.Write([]byte(`[{"id":42,"tmdbId":550,"monitored":true,"qualityProfileId":7}]`))
 				return
 			}
 			http.Error(w, "already added", http.StatusBadRequest)
@@ -225,7 +225,7 @@ func TestSubmitMovieRecoversFromEmptyAddResponse(t *testing.T) {
 					w.Write([]byte(`[]`))
 					return
 				}
-				w.Write([]byte(`[{"id":99,"tmdbId":550,"title":"Fight Club"}]`))
+				w.Write([]byte(`[{"id":99,"tmdbId":550,"title":"Fight Club","monitored":true,"qualityProfileId":7}]`))
 				return
 			}
 		default:

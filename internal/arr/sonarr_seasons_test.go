@@ -127,6 +127,9 @@ func (f *fakeSonarr) seriesJSON() map[string]any {
 		// Fields the plugin does not model must survive a read-modify-write.
 		"path": "/tv/Game of Thrones", "qualityProfileId": 7, "monitorNewItems": f.monitorNewItems,
 	}
+	if f.posted != nil {
+		series["qualityProfileId"] = f.posted["qualityProfileId"]
+	}
 	if f.refreshPolls > 0 {
 		series["addOptions"] = map[string]any{"searchForMissingEpisodes": false}
 	}
@@ -560,6 +563,37 @@ func TestSubmitSeriesWithUnknownSeasonsFails(t *testing.T) {
 		if f.posted != nil || len(f.puts) != 0 {
 			t.Fatalf("exists=%v: series changed despite the error", exists)
 		}
+	}
+}
+
+func TestSubmitSeriesRejectsPartiallyKnownSeasons(t *testing.T) {
+	for _, exists := range []bool{false, true} {
+		f := newFakeSonarr(t, exists, fakeSeason{Number: 1, Episodes: 5})
+		server := httptest.NewServer(sonarrV4(f.ServeHTTP))
+		_, err := f.submitWith(server, Request{Seasons: []int{1, 2}}, nil)
+		server.Close()
+		if err == nil || f.posted != nil || len(f.puts)+len(f.monitorCalls)+len(f.commands) != 0 {
+			t.Fatalf("exists=%v: partial season selection changed monitoring or was accepted: %v", exists, err)
+		}
+	}
+}
+
+func TestCheckSeriesStatusRequiresEntireSelection(t *testing.T) {
+	f := newFakeSonarr(t, true, fakeSeason{Number: 1, Monitored: true, Episodes: 1, Files: 1, FirstAired: "2024-01-01"})
+	for _, req := range []Request{
+		{Seasons: []int{1, 2}},
+		{Seasons: []int{1}, SeasonDetails: []SeasonDetail{{Number: 1, FirstAirDate: "2024-01-01", EpisodeCount: 2}}},
+	} {
+		if got := checkRequest(t, f, req); got.Status != StatusQueued {
+			t.Fatalf("only one of the requested episodes is known: %+v", got)
+		}
+		f.seasons = append(f.seasons, fakeSeason{Number: 2, Monitored: true, Episodes: 1, Files: 1, FirstAired: "2024-01-08"})
+		f.resetEpisodes()
+		if got := checkRequest(t, f, req); got.Status != StatusCompleted {
+			t.Fatalf("entire selection was imported: %+v", got)
+		}
+		f.seasons = f.seasons[:1]
+		f.resetEpisodes()
 	}
 }
 

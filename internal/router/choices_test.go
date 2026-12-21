@@ -165,7 +165,8 @@ func TestRequestProfilesRespectAllowedQualities(t *testing.T) {
 				{"id":3,"name":"Mixed","items":[{"allowed":true,"quality":{"resolution":2160}},{"allowed":true,"quality":{"resolution":720}}]},
 				{"id":4,"name":"Unavailable metadata"},
 				{"id":5,"name":"Incomplete","items":[{"allowed":true,"quality":{"resolution":0}},{"allowed":true,"quality":{"resolution":720}}]},
-				{"id":6,"name":"Unknown resolution","items":[{"allowed":true,"quality":{"resolution":0}}]}
+				{"id":6,"name":"Unknown resolution","items":[{"allowed":true,"quality":{"resolution":0}}]},
+				{"id":7,"name":"8K","items":[{"allowed":true,"quality":{"resolution":4320}}]}
 			]`)
 		default:
 			t.Errorf("unexpected probe %s", r.URL.Path)
@@ -202,13 +203,20 @@ func TestRequestProfilesRespectAllowedQualities(t *testing.T) {
 func TestExistingTitleHonorsChosenSettings(t *testing.T) {
 	for _, tc := range []struct {
 		name, media, profile, folder string
-		conflict, change, reject     bool
+		addStatus                    int
+		change, reject               bool
 	}{
 		{name: "movie profile", media: "movie", profile: "7", reject: true},
-		{name: "movie folder conflict", media: "movie", profile: "2", folder: "/other", conflict: true, reject: true},
+		{name: "movie folder conflict", media: "movie", profile: "2", folder: "/other", addStatus: 409, reject: true},
+		{name: "movie lost add", media: "movie", profile: "7", addStatus: 502},
+		{name: "movie empty add", media: "movie", profile: "7", addStatus: 201},
 		{name: "automatic movie", media: "movie"},
+		{name: "automatic movie profile after lost add", media: "movie", addStatus: 502},
 		{name: "series profile", media: "series", profile: "7", reject: true},
-		{name: "series folder conflict", media: "series", profile: "2", folder: "/other", conflict: true, reject: true},
+		{name: "series folder conflict", media: "series", profile: "2", folder: "/other", addStatus: 409, reject: true},
+		{name: "series rate limited add", media: "series", profile: "7", addStatus: 429},
+		{name: "series empty add", media: "series", profile: "7", addStatus: 201},
+		{name: "automatic series profile after lost add", media: "series", addStatus: 502},
 		{name: "series changed before monitoring", media: "series", profile: "2", change: true, reject: true},
 		{name: "movie matches selected profile only", media: "movie", profile: "2"},
 	} {
@@ -221,11 +229,16 @@ func TestExistingTitleHonorsChosenSettings(t *testing.T) {
 			var adds, edits atomic.Int32
 			path := "/api/v3/" + tc.media
 			existing := fmt.Sprintf(`{"id":91,"%sId":123,"qualityProfileId":2,"rootFolderPath":"/films","monitored":true,"hasFile":true,"seasons":[{"seasonNumber":1,"monitored":false}]}`, id)
+			if tc.addStatus != 0 && tc.profile == "" {
+				// Automatic adoption can keep an existing profile. Resolving a
+				// lost add needs the profile that was actually submitted.
+				existing = strings.Replace(existing, `"monitored":false`, `"monitored":true`, 1)
+			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet {
-					if tc.conflict && r.URL.Path == path && r.Method == http.MethodPost {
+					if tc.addStatus != 0 && r.URL.Path == path && r.Method == http.MethodPost {
 						adds.Add(1)
-						w.WriteHeader(http.StatusConflict)
+						w.WriteHeader(tc.addStatus)
 						return
 					}
 					edits.Add(1)
@@ -240,7 +253,7 @@ func TestExistingTitleHonorsChosenSettings(t *testing.T) {
 					body = `[{"id":2,"name":"Balanced"},{"id":7,"name":"High"}]`
 				case path:
 					body = "[" + existing + "]"
-					if tc.conflict && adds.Load() == 0 {
+					if tc.addStatus != 0 && adds.Load() == 0 {
 						body = "[]"
 					}
 				case "/api/v5/settings/metadata":
@@ -286,12 +299,12 @@ func TestExistingTitleHonorsChosenSettings(t *testing.T) {
 			}
 			ops := []*pb.FulfillmentOperation{{TargetId: "t1", OperationKey: "o1", Job: plan.Jobs[0]}}
 			res, err := s.Submit(t.Context(), &pb.SubmitRequest{Request: req.Request, Connections: req.Connections, Operations: ops})
-			if err != nil || len(res.GetResults()) != 1 || edits.Load() != 0 || tc.conflict != (adds.Load() == 1) {
+			if err != nil || len(res.GetResults()) != 1 || edits.Load() != 0 || adds.Load() > 1 || (tc.addStatus != 0) != (adds.Load() == 1) {
 				t.Fatalf("unexpected writes: adds %d, edits %d, result %v: %v", adds.Load(), edits.Load(), res, err)
 			}
 			got := res.Results[0]
 			if tc.reject {
-				if tc.conflict {
+				if tc.addStatus != 0 {
 					recovered, err := s.GetStatus(t.Context(), &pb.GetStatusRequest{Request: req.Request, Connections: req.Connections, Operations: ops})
 					if err != nil || len(recovered.GetResults()) != 0 {
 						t.Fatalf("recovered title in another folder: %v, %v", recovered, err)
@@ -299,6 +312,10 @@ func TestExistingTitleHonorsChosenSettings(t *testing.T) {
 				}
 				if got.Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED || got.GetDiagnostic().GetCode() != "choices" || got.ExternalId != "" {
 					t.Fatalf("adopted mismatched title %v", got)
+				}
+			} else if tc.addStatus != 0 {
+				if got.Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_UNCERTAIN || got.ExternalId != "" || got.GetDiagnostic().GetRetryable() {
+					t.Fatalf("adopted an ambiguous add with conflicting settings: %v", got)
 				}
 			} else if got.ExternalId != "91" || got.Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ALREADY_PRESENT || got.Status != "queued" {
 				t.Fatalf("expected adoption %v", got)

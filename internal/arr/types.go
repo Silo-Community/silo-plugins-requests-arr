@@ -45,6 +45,7 @@ type Request struct {
 	// (TMDB): see SeasonDetail. Empty when the host sent none.
 	SeasonDetails []SeasonDetail
 	ExternalID    string // set by CheckStatus probes
+	VerifyTitle   bool   // verify the original title before trusting a saved provider ID
 }
 
 // SeasonDetail is one requested season as the host numbers it. Sonarr splits

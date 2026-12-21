@@ -72,6 +72,9 @@ func seriesPolicy(policy, status string, seasons []seasonResource, episodes []ep
 	return out
 }
 
+// Preserve the accepted reference if a later setup step fails after a PUT.
+var errSeriesUpdated = errors.New("sonarr: series monitoring changed")
+
 func (c *SonarrClient) reuseSeries(ctx context.Context, client *httpclient.Client, existing seriesResource, req Request, in Instance) (FulfillmentResult, error) {
 	if !in.matchesChoices(existing.QualityProfileID, existing.RootFolderPath) {
 		return FulfillmentResult{}, ErrChoiceConflict
@@ -91,12 +94,15 @@ func (c *SonarrClient) reuseSeries(ctx context.Context, client *httpclient.Clien
 	}
 	selection, episodes, err := seriesScope(readCtx, client, existing.ID, seasons, req, policy, existing.Status)
 	if err != nil {
-		if (readCtx.Err() != nil || temporarySonarrError(err)) && ctx.Err() == nil {
+		if (readCtx.Err() != nil || TemporaryServiceError(err)) && ctx.Err() == nil {
 			return FulfillmentResult{}, ErrStillAdding
 		}
 		return FulfillmentResult{}, err
 	}
-	if err := c.addSeasons(ctx, client, existing.ID, selection, episodes, in, true, len(req.Seasons) == 0); err != nil {
+	if err := c.addSeasons(ctx, client, existing, selection, episodes, in, true, len(req.Seasons) == 0); err != nil {
+		if errors.Is(err, errSeriesUpdated) {
+			return resultFromSeries(existing), err
+		}
 		return FulfillmentResult{}, err
 	}
 	result := resultFromSeries(existing)
@@ -183,7 +189,13 @@ func updateSeriesFlags(ctx context.Context, client *httpclient.Client, path stri
 		}
 		body := map[string]any{"episodeIds": ids, "monitored": false}
 		if e := client.DoJSON(ctx, http.MethodPut, "/api/v3/episode/monitor", body, nil); e != nil {
+			if err == nil {
+				return fmt.Errorf("%w: %w", errSeriesUpdated, ErrMonitoringRestore)
+			}
 			return ErrMonitoringRestore
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %w", errSeriesUpdated, err)
 		}
 	}
 	return err

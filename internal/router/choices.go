@@ -57,7 +57,7 @@ func describeRequestFields(ctx context.Context, req *pb.DescribeConnectionReques
 		d.Diagnostics = []*pb.FulfillmentDiagnostic{{Code: "options", Message: "Could not check the server options.", Retryable: true}}
 		return
 	}
-	cfg := preset(req.Connection, a, descriptorToRequest(req.Request), req.Source == "standard").GetConfig().AsMap()
+	cfg := preset(req.Connection, a, descriptorToRequest(req.Request), req.Source == "standard", req.Host != nil).GetConfig().AsMap()
 	overrides := a.Overrides.AsMap()
 	for _, f := range fields {
 		value, ok := overrides[f.Key]

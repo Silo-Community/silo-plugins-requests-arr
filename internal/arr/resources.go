@@ -3,11 +3,30 @@ package arr
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
 )
+
+// ErrPreflight marks failures before the first upstream write.
+var ErrPreflight = errors.New("could not validate the order")
+
+func preflightError(err error) error {
+	return fmt.Errorf("%w: %w", ErrPreflight, err)
+}
+
+// TemporaryServiceError identifies errors safe to retry on a read. A write
+// with the same error may already have reached the service.
+func TemporaryServiceError(err error) bool {
+	if status, ok := errors.AsType[*httpclient.StatusError](err); ok {
+		return status.StatusCode == http.StatusRequestTimeout || status.StatusCode == http.StatusTooManyRequests || status.StatusCode >= 500
+	}
+	_, transport := errors.AsType[*url.Error](err)
+	return transport
+}
 
 type RootFolderResource struct {
 	Path       string `json:"path"`
@@ -51,7 +70,7 @@ func (p QualityProfileResource) supports(uhd bool) bool {
 			if height <= 0 {
 				continue
 			}
-			if (height >= 2160) == uhd {
+			if uhd && height == 2160 || !uhd && height < 2160 {
 				return true
 			}
 			known = true

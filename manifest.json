@@ -1,13 +1,13 @@
 {
   "plugin_id": "silo.requests.arr",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "checksum": "__CHECKSUM__",
   "silo_api_version": "v1",
   "presentation": {
     "display_name": "Sonarr & Radarr Requests",
     "summary": "Route movie and series requests to one or more Sonarr and Radarr instances.",
-    "description_markdown": "Fulfills approved Silo requests directly through Sonarr and Radarr. Multiple connections can cover HD and 4K libraries, different root folders and quality profiles, tags, search behavior, and dedicated anime overrides.",
-    "setup_markdown": "Install the plugin, then add Sonarr and Radarr connections in Silo with each service URL and API key. Configure the root folder, quality profile, tags, default and 4K roles, and any anime overrides for each connection. The plugin is stateless; Silo supplies credentials for every request.",
+    "description_markdown": "Send movie requests to Radarr and series or selected seasons to Sonarr. Each connection offers Standard or 4K. On servers with request planning, administrators can let requesters and approvers choose from that service's profiles and folders.",
+    "setup_markdown": "Add each service in Silo with its URL and API key. Choose a root folder, a matching quality profile and any anime settings. Turn on 4K instance for a service that supplies 2160p files. Use separate instances for Standard and 4K copies.",
     "homepage_url": "https://github.com/Silo-Community/silo-plugins-requests-arr",
     "source_url": "https://github.com/Silo-Community/silo-plugins-requests-arr",
     "support_url": "https://github.com/Silo-Community/silo-plugins-requests-arr/issues",
@@ -45,7 +45,7 @@
       "display_name": "Sonarr / Radarr",
       "description": "Fulfills movie/series requests against multi-instance Sonarr/Radarr.",
       "request_router": {
-        "fulfillment": {"revision": 1},
+        "fulfillment": {"revision": 1, "features": ["results.v1"]},
         "supports_seasons": true,
         "reports_download_progress": true
       },
@@ -53,7 +53,7 @@
         {
           "key": "connection",
           "title": "Connection",
-          "json_schema": "{\"type\":\"object\",\"properties\":{\"service_kind\":{\"type\":\"string\"},\"root_folder\":{\"type\":\"string\"},\"quality_profile_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"is_default\":{\"type\":\"boolean\"},\"is_4k\":{\"type\":\"boolean\"},\"is_default_4k\":{\"type\":\"boolean\"},\"search_on_add\":{\"type\":\"boolean\"},\"monitor\":{\"type\":\"string\"},\"minimum_availability\":{\"type\":\"string\"},\"series_type\":{\"type\":\"string\"},\"season_folder\":{\"type\":\"boolean\"},\"metadata_language\":{\"type\":\"integer\"},\"anime_enabled\":{\"type\":\"boolean\"},\"anime_root_folder\":{\"type\":\"string\"},\"anime_quality_profile_id\":{\"type\":\"integer\"},\"anime_tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}}}",
+          "json_schema": "{\"type\":\"object\",\"properties\":{\"service_kind\":{\"type\":\"string\"},\"root_folder\":{\"type\":\"string\"},\"quality_profile_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"is_default\":{\"type\":\"boolean\"},\"is_4k\":{\"type\":\"boolean\"},\"is_default_4k\":{\"type\":\"boolean\"},\"search_on_add\":{\"type\":\"boolean\"},\"search_for_cutoff_unmet\":{\"type\":\"boolean\"},\"monitored\":{\"type\":\"boolean\"},\"monitor\":{\"type\":\"string\"},\"minimum_availability\":{\"type\":\"string\"},\"series_type\":{\"type\":\"string\"},\"season_folder\":{\"type\":\"boolean\"},\"metadata_language\":{\"type\":\"integer\"},\"anime_enabled\":{\"type\":\"boolean\"},\"anime_root_folder\":{\"type\":\"string\"},\"anime_quality_profile_id\":{\"type\":\"integer\"},\"anime_tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}}}",
           "admin_form": {
             "submit_label": "Save connection",
             "fields": [
@@ -123,6 +123,36 @@
                 "label": "Search on add",
                 "control": "ADMIN_FORM_CONTROL_SWITCH",
                 "default_value": true
+              },
+              {
+                "key": "search_for_cutoff_unmet",
+                "label": "Search for quality upgrades on add",
+                "description": "Ask Sonarr to search for episodes below the quality profile cutoff when adding a series.",
+                "control": "ADMIN_FORM_CONTROL_SWITCH",
+                "default_value": false,
+                "show_when": [
+                  {
+                    "field": "service_kind",
+                    "equals": [
+                      "sonarr"
+                    ]
+                  }
+                ]
+              },
+              {
+                "key": "monitored",
+                "label": "Monitor movies",
+                "description": "Monitor new movies and enable monitoring for existing movies when requested.",
+                "control": "ADMIN_FORM_CONTROL_SWITCH",
+                "default_value": true,
+                "show_when": [
+                  {
+                    "field": "service_kind",
+                    "equals": [
+                      "radarr"
+                    ]
+                  }
+                ]
               },
               {
                 "key": "monitor",
@@ -313,6 +343,8 @@
                   "is_4k",
                   "is_default_4k",
                   "search_on_add",
+                  "search_for_cutoff_unmet",
+                  "monitored",
                   "monitor",
                   "minimum_availability",
                   "series_type",
