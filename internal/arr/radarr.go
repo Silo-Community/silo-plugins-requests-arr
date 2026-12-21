@@ -88,19 +88,7 @@ func (c *RadarrClient) SubmitMovie(ctx context.Context, req Request, integration
 	if err != nil {
 		return FulfillmentResult{}, err
 	}
-	movie.RootFolderPath = integration.RootFolder
-	movie.QualityProfileID = *integration.QualityProfileID
-	movie.Monitored = BoolOption(integration.Options, "monitored", true)
-	movie.MinimumAvailability = StringOption(integration.Options, "minimum_availability", "released")
-	movie.Tags = integration.Tags
-	movie.AddOptions = addMovieOptions{
-		SearchForMovie: BoolOption(
-			integration.Options,
-			"search_for_movie",
-			BoolOption(integration.Options, "search_on_add", true),
-		),
-		Monitor: StringOption(integration.Options, "monitor", "movieOnly"),
-	}
+	movie.configure(integration)
 
 	var created movieResource
 	if postErr := client.PostJSON(ctx, "/api/v3/movie", movie, &created); postErr != nil {
@@ -122,6 +110,24 @@ func (c *RadarrClient) SubmitMovie(ctx context.Context, req Request, integration
 		return AcceptedWithoutResponse("radarr"), nil
 	}
 	return resultFromMovie(created), nil
+}
+
+// configure sets what the connection decides about a new movie. The connection
+// must have a quality profile.
+func (m *movieResource) configure(integration Instance) {
+	m.RootFolderPath = integration.RootFolder
+	m.QualityProfileID = *integration.QualityProfileID
+	m.Monitored = BoolOption(integration.Options, "monitored", true)
+	m.MinimumAvailability = StringOption(integration.Options, "minimum_availability", "released")
+	m.Tags = integration.Tags
+	m.AddOptions = addMovieOptions{
+		SearchForMovie: BoolOption(
+			integration.Options,
+			"search_for_movie",
+			BoolOption(integration.Options, "search_on_add", true),
+		),
+		Monitor: StringOption(integration.Options, "monitor", "movieOnly"),
+	}
 }
 
 func (c *RadarrClient) findMovieByTMDBID(ctx context.Context, client *httpclient.Client, tmdbID int) (movieResource, bool, error) {
