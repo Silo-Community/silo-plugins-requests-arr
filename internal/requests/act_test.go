@@ -66,7 +66,7 @@ func Test4KIsOnlyOfferedToThoseWhoMayHaveIt(t *testing.T) {
 	}
 	w.configure(func(s settings) { delete(s, "radarr_4k") })
 	resp = w.act(bob, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune, Values: values(fieldVersions, anys(uhd))})
-	if got := resp.GetInvalid().GetFieldErrors()[fieldVersions]; got != "4K can not be requested." {
+	if got := resp.GetInvalid().GetFieldErrors()[fieldVersions]; got != "4K cannot be requested." {
 		t.Errorf("answer without a 4K server = %v", resp)
 	}
 }
@@ -295,5 +295,27 @@ func TestDescribe(t *testing.T) {
 	w.configure(func(s settings) { delete(s, "radarr") })
 	if got := describe(); got.GetReady() || got.GetProblem() == "" {
 		t.Errorf("description without a service = %v", got)
+	}
+}
+
+// Older apps show none of the plugin's words and go by these two codes.
+func TestRefusalCodesOlderAppsKnow(t *testing.T) {
+	w := newWorld(t)
+	w.inLibrary(dune, movieFacts(1080, 2160))
+	w.request(alice, arcane, nil)
+	code := func(title *pluginv1.RequestTitle, preview bool) string {
+		return w.act(bob, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: title, Preview: preview, Interactive: preview}).GetRefused().GetCode()
+	}
+	for _, preview := range []bool{false, true} {
+		if got := code(dune, preview); got != "already_available" {
+			t.Errorf("preview %v of a title that is there: %q", preview, got)
+		}
+	}
+	if got := code(arcane, false); got != "already_requested" {
+		t.Errorf("a requested title: %q", got)
+	}
+	// Neither person saw the other's request, and the host refused the second.
+	if got := refuseProblem(&pluginv1.RequestCommitProblem{Code: problemDuplicate}, arcane).GetRefused().GetCode(); got != "already_requested" {
+		t.Errorf("a duplicate: %q", got)
 	}
 }

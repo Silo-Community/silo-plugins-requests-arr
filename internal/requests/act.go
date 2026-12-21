@@ -47,7 +47,7 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 	current := s.current()
 	offered := current.versions(mediaType)
 	if len(offered) == 0 {
-		return refuse("not_set_up", plainKind(mediaType)+" can not be requested yet. An administrator has to set up "+arr.KindLabel(slotFor(mediaType, standard).kind)+"."), nil
+		return refuse("not_set_up", plainKind(mediaType)+" cannot be requested yet. An administrator has to set up "+arr.KindLabel(slotFor(mediaType, standard).kind)+"."), nil
 	}
 	if !identified(title) {
 		return refuse("unknown_title", "Silo does not know this title well enough to request it."), nil
@@ -76,10 +76,10 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 
 	versions := slices.DeleteFunc(slices.Clone(choice.versions), func(v string) bool { return there[v] })
 	if len(versions) == 0 {
-		return refuse("available", alreadyAvailable(title, choice.versions, choice.seasons)), nil
+		return refuse(requestsystem.RefusedAvailable, alreadyAvailable(title, choice.versions, choice.seasons)), nil
 	}
 	if message := conflict(title, versions, choice.seasons, taken); message != "" {
-		return refuse("already_requested", message), nil
+		return refuse(requestsystem.RefusedRequested, message), nil
 	}
 
 	data := newData(req.GetOrigin(), versions, choice.seasons)
@@ -192,7 +192,7 @@ func readChoice(req *pluginv1.RequestActionRequest, offered []string) (choice, m
 		out.versions, out.versionsGiven = nil, true
 		for _, version := range stringsOf(given) {
 			if !slices.Contains(offered, version) {
-				invalid[fieldVersions] = versionName(version) + " can not be requested."
+				invalid[fieldVersions] = versionName(version) + " cannot be requested."
 				if version != uhd {
 					invalid[fieldVersions] = "That version does not exist."
 				}
@@ -383,9 +383,9 @@ func isAre(seasons []int) string {
 func refuseTaken(title *pluginv1.RequestTitle, offered []string, seasons []int, there map[string]bool, taken map[partKey]bool) *pluginv1.RequestActionResponse {
 	missing := slices.DeleteFunc(slices.Clone(offered), func(v string) bool { return there[v] })
 	if message := conflict(title, missing, seasons, taken); message != "" {
-		return refuse("already_requested", message)
+		return refuse(requestsystem.RefusedRequested, message)
 	}
-	return refuse("available", alreadyAvailable(title, []string{standard}, seasons))
+	return refuse(requestsystem.RefusedAvailable, alreadyAvailable(title, []string{standard}, seasons))
 }
 
 // createForm asks for the version and the seasons. It returns nil when every
@@ -527,7 +527,7 @@ func refuseProblem(problem *pluginv1.RequestCommitProblem, title *pluginv1.Reque
 	case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_STALE:
 		return stale(problem.GetRecordId())
 	case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_DUPLICATE:
-		return refuse("already_requested", quoted(title)+" is already requested.")
+		return refuse(requestsystem.RefusedRequested, quoted(title)+" is already requested.")
 	case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_LIMIT:
 		if in4K {
 			return refuse("limit", "You have no 4K requests left for now.")

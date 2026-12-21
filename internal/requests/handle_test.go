@@ -9,6 +9,7 @@ import (
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/requestsystem"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr/arrtest"
@@ -220,7 +221,7 @@ func TestOnlyThe4KCopyIsDeleted(t *testing.T) {
 	if got := w.parts(id); !slices.Equal(got, []string{"Standard: Available", "4K: Removed. It was deleted from the library."}) {
 		t.Errorf("parts = %q", got)
 	}
-	if resp := w.act(bob, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune}); resp.GetRefused().GetCode() != "available" {
+	if resp := w.act(bob, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune}); resp.GetRefused().GetCode() != requestsystem.RefusedAvailable {
 		t.Errorf("Standard can be requested although it is there: %v", resp)
 	}
 	w.request(bob, dune, []string{uhd})
