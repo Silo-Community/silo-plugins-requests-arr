@@ -38,10 +38,10 @@ var outsideWrites = map[string]struct {
 		return id
 	}, func(w *world) bool { return w.radarr.Count(addMovie) == 2 }},
 	"adding the second version": {"request.4k", func(w *world) string {
-		w.radarr4.Intercept = down
+		w.radarr4.Intercept(down)
 		id := w.request(alice, dune, []string{standard, uhd})
 		w.deliver() // Standard is ordered, and the record is working
-		w.radarr4.Intercept = nil
+		w.radarr4.Intercept(nil)
 		return id
 	}, func(w *world) bool { return w.radarr.Count(addMovie) == 1 && w.radarr4.Count(addMovie) == 1 }},
 	"turning a movie's monitoring back on": {"request", func(w *world) string {
@@ -154,14 +154,14 @@ func TestPermissionChangesBetweenTwoChanges(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := newWorld(t)
 			w.radarr.Put(arrtest.Movie{TMDBID: 438631, Title: "Dune", Profile: arrtest.ProfileHD})
-			w.radarr.Applied = func(write string) bool {
+			w.radarr.Applied(func(write string) bool {
 				if write == editMovie {
 					w.host.mu.Lock()
 					defer w.host.mu.Unlock()
 					w.host.grants[alice]["request"] = level
 				}
 				return true
-			}
+			})
 			id := w.request(alice, dune, nil)
 			w.pass(time.Hour)
 			if got := w.radarr.Commands(); len(got) != 0 {
@@ -212,9 +212,9 @@ func TestApprovalNoLongerNeededWhenItWasWritten(t *testing.T) {
 func TestCrashAfterTheIntentThenPermissionOff(t *testing.T) {
 	w := newWorld(t)
 	id := w.request(alice, dune, nil)
-	w.radarr.Intercept = func(rw http.ResponseWriter, r *http.Request) bool { return r.Method == http.MethodPost && down(rw, r) }
+	w.radarr.Intercept(func(rw http.ResponseWriter, r *http.Request) bool { return r.Method == http.MethodPost && down(rw, r) })
 	w.deliver()
-	w.radarr.Intercept = nil
+	w.radarr.Intercept(nil)
 	w.restart()
 	w.host.grants[alice]["request"] = needsAsking
 	w.pass(time.Hour)

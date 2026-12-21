@@ -119,19 +119,19 @@ var (
 	seriesTypes           = []string{"standard", "daily", "anime"}
 )
 
-// checkAddress accepts only a plain web address. Credentials in it would be
-// shown to every administrator.
-func checkAddress(raw string) error {
+// checkAddress says what is wrong with an address, or returns "". Credentials
+// in it would be shown to every administrator.
+func checkAddress(raw string) string {
 	u, err := url.Parse(raw)
 	switch {
 	case err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Host == "":
-		return errors.New("Enter an address that starts with http:// or https://.")
+		return "Enter an address that starts with http:// or https://."
 	case u.User != nil:
-		return errors.New("Leave the user name and password out of the address.")
+		return "Leave the user name and password out of the address."
 	case u.RawQuery != "" || u.Fragment != "":
-		return errors.New("Enter only the address, without ? or #.")
+		return "Enter only the address, without ? or #."
 	}
-	return nil
+	return ""
 }
 
 // instance is the service as the shared Radarr and Sonarr code takes it.

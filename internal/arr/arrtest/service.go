@@ -63,11 +63,24 @@ type Service struct {
 	writes   []string
 	keepsOff bool
 
-	// Intercept sees every request first. It can answer it by returning true.
-	Intercept func(w http.ResponseWriter, r *http.Request) bool
-	// Applied is called after a write took effect and before it is answered.
-	// Returning false loses the answer.
-	Applied func(write string) bool
+	intercept func(w http.ResponseWriter, r *http.Request) bool
+	applied   func(write string) bool
+}
+
+// Intercept makes f see every request first. f answers one itself by returning
+// true. nil ends it.
+func (s *Service) Intercept(f func(w http.ResponseWriter, r *http.Request) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.intercept = f
+}
+
+// Applied makes f hear of each write after it took effect and before it is
+// answered. The answer is lost when f returns false. nil ends it.
+func (s *Service) Applied(f func(write string) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.applied = f
 }
 
 type handler func(r *http.Request, body map[string]any) (status int, answer any)
@@ -110,7 +123,10 @@ func (s *Service) start(t testing.TB, app string, now func() time.Time, routes m
 		http.NotFound(w, r)
 	})
 	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.Intercept != nil && s.Intercept(w, r) {
+		s.mu.Lock()
+		intercept := s.intercept
+		s.mu.Unlock()
+		if intercept != nil && intercept(w, r) {
 			return
 		}
 		if r.Header.Get("X-Api-Key") != Key {
@@ -136,8 +152,9 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request, handle handler) 
 	if r.Method != http.MethodGet {
 		s.writes = append(s.writes, write)
 	}
+	applied := s.applied
 	s.mu.Unlock()
-	if r.Method != http.MethodGet && status < 300 && s.Applied != nil && !s.Applied(write) {
+	if r.Method != http.MethodGet && status < 300 && applied != nil && !applied(write) {
 		Drop(w)
 		return
 	}

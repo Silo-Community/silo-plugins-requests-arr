@@ -49,13 +49,13 @@ func (w *world) arm(points int) *fuse {
 	}
 	w.host.before, w.host.after = step, step
 	for _, s := range []*arrtest.Service{&w.radarr.Service, &w.radarr4.Service, &w.sonarr.Service, &w.sonarr4.Service} {
-		s.Intercept = func(rw http.ResponseWriter, r *http.Request) bool {
+		s.Intercept(func(rw http.ResponseWriter, r *http.Request) bool {
 			if isDead() || r.Method != http.MethodGet && step() != nil {
 				return down(rw, r)
 			}
 			return false
-		}
-		s.Applied = func(string) bool { return step() == nil }
+		})
+		s.Applied(func(string) bool { return step() == nil })
 	}
 	return f
 }

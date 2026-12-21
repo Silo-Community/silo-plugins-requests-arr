@@ -161,14 +161,6 @@ func (o *order) inFlight(now time.Time) bool {
 	return o.Note.Sent != "" && !added && now.Before(o.Note.SentAt.Add(settleTime))
 }
 
-func (d *recordData) parts() []*part {
-	var out []*part
-	for _, o := range d.Orders {
-		out = append(out, o.Parts...)
-	}
-	return out
-}
-
 func (d *recordData) open() bool {
 	return slices.ContainsFunc(d.Orders, (*order).open)
 }

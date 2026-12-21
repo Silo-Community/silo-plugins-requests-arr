@@ -210,22 +210,26 @@ func readChoice(req *pluginv1.RequestActionRequest, offered []string) (choice, m
 			out.seasons = append(out.seasons, int(season))
 		}
 		if given, ok := values[fieldSeasons]; ok {
-			seasons, err := parseSeasons(stringsOf(given))
-			if err != nil {
-				invalid[fieldSeasons] = err.Error()
+			seasons, problem := parseSeasons(stringsOf(given))
+			if problem != "" {
+				invalid[fieldSeasons] = problem
 			}
 			out.seasons = seasons
 		}
 		slices.Sort(out.seasons)
 		out.seasons = slices.Compact(out.seasons)
 		if limit := maxSeasons / max(len(out.versions), 1); len(out.seasons) > limit {
-			invalid[fieldSeasons] = fmt.Sprintf("Ask for at most %d seasons at a time, or for the whole series.", limit)
+			invalid[fieldSeasons] = tooManySeasons(limit)
 		}
 	}
 	if len(invalid) == 0 {
 		return out, nil
 	}
 	return out, invalid
+}
+
+func tooManySeasons(limit int) string {
+	return fmt.Sprintf("Ask for at most %d seasons at a time, or for the whole series.", limit)
 }
 
 // stringsOf reads a list, or a single value, of a form.
@@ -250,15 +254,15 @@ var (
 	dash        = regexp.MustCompile(`\s*[-–]\s*`)
 )
 
-// parseSeasons reads "1, 3-5". Nothing means the whole series.
-func parseSeasons(texts []string) ([]int, error) {
-	var out []int
+// parseSeasons reads "1, 3-5", or says what is wrong with it. Nothing means
+// the whole series.
+func parseSeasons(texts []string) (seasons []int, problem string) {
 	for _, text := range texts {
 		text = dash.ReplaceAllString(text, "-")
 		for _, word := range strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == ';' || r == ' ' }) {
 			match := seasonRange.FindStringSubmatch(word)
 			if match == nil {
-				return nil, errors.New("Enter season numbers, such as 1, 3-5.")
+				return nil, "Enter season numbers, such as 1, 3-5."
 			}
 			first, _ := strconv.Atoi(match[1])
 			last := first
@@ -266,14 +270,14 @@ func parseSeasons(texts []string) ([]int, error) {
 				last, _ = strconv.Atoi(match[2])
 			}
 			if last < first || last-first > maxSeasons {
-				return nil, fmt.Errorf("Ask for at most %d seasons at a time, or for the whole series.", maxSeasons)
+				return nil, tooManySeasons(maxSeasons)
 			}
 			for n := first; n <= last; n++ {
-				out = append(out, n)
+				seasons = append(seasons, n)
 			}
 		}
 	}
-	return out, nil
+	return seasons, ""
 }
 
 // alreadyThere returns the versions of what was asked for that this person

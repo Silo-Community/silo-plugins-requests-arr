@@ -241,14 +241,17 @@ func TestOnlyOneSeasonIsDeleted(t *testing.T) {
 
 func TestOutageIsNoDeletion(t *testing.T) {
 	for name, intercept := range map[string]func(http.ResponseWriter, *http.Request) bool{
-		"no connection":    down,
-		"gateway error":    answer(502, "bad gateway"),
-		"key rejected":     answer(401, ""),
-		"not found":        answer(404, ""),
-		"login page":       answer(200, "<html>sign in</html>"),
-		"empty answer":     answer(200, ""),
-		"null":             answer(200, "null"),
-		"redirect to SSO":  func(w http.ResponseWriter, r *http.Request) bool { http.Redirect(w, r, "/login", 302); return true },
+		"no connection": down,
+		"gateway error": answer(502, "bad gateway"),
+		"key rejected":  answer(401, ""),
+		"not found":     answer(404, ""),
+		"login page":    answer(200, "<html>sign in</html>"),
+		"empty answer":  answer(200, ""),
+		"null":          answer(200, "null"),
+		"redirect to SSO": func(w http.ResponseWriter, r *http.Request) bool {
+			http.Redirect(w, r, "/login", http.StatusFound)
+			return true
+		},
 		"starting service": answer(503, `{"message":"Radarr is starting up"}`),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -256,7 +259,7 @@ func TestOutageIsNoDeletion(t *testing.T) {
 			id := w.request(alice, dune, nil)
 			w.deliver()
 			before := w.record(id)
-			w.radarr.Intercept = intercept
+			w.radarr.Intercept(intercept)
 			w.pass(72 * time.Hour)
 			after := w.record(id)
 			if after.Phase != before.Phase || after.Label != before.Label || after.Detail != before.Detail || !slices.Equal(w.parts(id), []string{"Standard: Searching"}) {
@@ -265,7 +268,7 @@ func TestOutageIsNoDeletion(t *testing.T) {
 			if wait := after.DueAt.AsTime().Sub(w.clock.now()); wait > 30*time.Minute {
 				t.Errorf("looks again in %s", wait)
 			}
-			w.radarr.Intercept = nil
+			w.radarr.Intercept(nil)
 			w.radarr.Change(438631, func(m *arrtest.Movie) { m.Resolution = 1080 })
 			w.pass(time.Hour)
 			w.shows(id, working, "Downloaded")
@@ -281,10 +284,10 @@ func TestTheAPIKeyIsNotCarriedElsewhere(t *testing.T) {
 		_, _ = rw.Write([]byte("[]"))
 	}))
 	defer elsewhere.Close()
-	w.radarr.Intercept = func(rw http.ResponseWriter, r *http.Request) bool {
+	w.radarr.Intercept(func(rw http.ResponseWriter, r *http.Request) bool {
 		http.Redirect(rw, r, elsewhere.URL+r.URL.Path, http.StatusTemporaryRedirect)
 		return true
-	}
+	})
 	id := w.request(alice, dune, nil)
 	w.pass(time.Hour)
 	if asked != 0 {
@@ -295,13 +298,13 @@ func TestTheAPIKeyIsNotCarriedElsewhere(t *testing.T) {
 
 func TestOrderWaitsForAServiceThatIsDown(t *testing.T) {
 	w := newWorld(t)
-	w.radarr.Intercept = down
+	w.radarr.Intercept(down)
 	id := w.request(alice, dune, []string{standard, uhd})
 	w.pass(3 * time.Hour)
 	if got := w.parts(id); !slices.Equal(got, []string{"Standard: Waiting for Radarr. Radarr is not answering.", "4K: Searching"}) {
 		t.Errorf("parts = %q", got)
 	}
-	w.radarr.Intercept = nil
+	w.radarr.Intercept(nil)
 	w.pass(time.Hour)
 	if got := w.parts(id); !slices.Equal(got, []string{"Standard: Searching", "4K: Searching"}) {
 		t.Errorf("parts = %q", got)
@@ -762,12 +765,12 @@ func TestWatchlistRemoval(t *testing.T) {
 func TestPersonRemovedWhileTheirOrderIsSent(t *testing.T) {
 	w := newWorld(t)
 	id := w.request(alice, dune, nil)
-	w.radarr.Applied = func(string) bool {
+	w.radarr.Applied(func(string) bool {
 		w.host.mu.Lock()
 		defer w.host.mu.Unlock()
 		delete(w.host.records, id)
 		return true
-	}
+	})
 	w.deliver()
 	event := w.event(&pluginv1.RequestPersonRemoved{AccountId: alice.account})
 	if got := w.handle(event); !slices.Equal(got, []string{event.Id}) {
@@ -785,9 +788,9 @@ func TestRequesterLosesAccessBeforeTheOrder(t *testing.T) {
 	id := w.request(alice, dune, nil)
 	w.deliver()
 	w.do(boss, kindApprove, id)
-	w.radarr.Intercept = down // approved, but not started at Radarr
+	w.radarr.Intercept(down) // approved, but not started at Radarr
 	w.deliver()
-	w.radarr.Intercept = nil
+	w.radarr.Intercept(nil)
 	w.shows(id, waiting, "Waiting for Radarr")
 
 	w = newWorld(t)
@@ -848,9 +851,9 @@ func TestRepeatedAndLateEvents(t *testing.T) {
 func TestClockBehindTheDatabase(t *testing.T) {
 	w := newWorld(t)
 	id := w.request(alice, dune, nil)
-	w.radarr.Applied = func(string) bool { return false } // leaves a change in flight
+	w.radarr.Applied(func(string) bool { return false }) // leaves a change in flight
 	w.deliver()
-	w.radarr.Applied = nil
+	w.radarr.Applied(nil)
 	record := w.record(id)
 	if left := record.DueAt.AsTime().Sub(w.clock.now()); left < 2*time.Minute {
 		t.Fatalf("the unknown change is looked up after %s", left)
@@ -879,7 +882,7 @@ func TestLibraryChangeWhileAnOrderIsSent(t *testing.T) {
 	other.now = w.clock.now
 	other.settings.Store(&w.config)
 	seen := false
-	w.radarr.Intercept = func(_ http.ResponseWriter, r *http.Request) bool {
+	w.radarr.Intercept(func(_ http.ResponseWriter, r *http.Request) bool {
 		if r.Method == http.MethodPost && !seen {
 			seen = true
 			revision := w.record(id).Revision
@@ -891,7 +894,7 @@ func TestLibraryChangeWhileAnOrderIsSent(t *testing.T) {
 			}
 		}
 		return false
-	}
+	})
 	w.deliver()
 	w.shows(id, working, "Searching")
 	if got := w.radarr.Count(addMovie); got != 1 {
