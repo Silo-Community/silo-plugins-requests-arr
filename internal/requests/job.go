@@ -1,0 +1,638 @@
+package requests
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strconv"
+	"time"
+
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr"
+)
+
+const (
+	// writeTimeout bounds one change in Radarr or Sonarr. Adding a series
+	// waits for its metadata.
+	writeTimeout = time.Minute
+	// settleTime is when a write whose outcome is unknown can no longer be on
+	// its way. Nobody looks it up or repeats it before.
+	settleTime = 3 * time.Minute
+	// maxWrites bounds the changes made for one order in one go.
+	maxWrites = 6
+)
+
+// How long to wait before looking again.
+const (
+	soon             = 15 * time.Second // the service is still adding the title
+	whileDownloading = 30 * time.Second
+	whileUnreleased  = 12 * time.Hour
+	whileStuck       = time.Hour
+	longestRefusal   = 24 * time.Hour
+	longestOutage    = 30 * time.Minute
+	// lostGrace covers a file that is being replaced by a better one.
+	lostGrace = 10 * time.Minute
+	// goneGrace is how long Silo gets to find files whose entry was deleted.
+	goneGrace = 2 * time.Hour
+	// scanPatience is how long Silo may take to find a downloaded file before
+	// someone should look at it.
+	scanPatience = 24 * time.Hour
+)
+
+// job is one look at one record.
+type job struct {
+	*worker
+	record *pluginv1.RequestRecord
+	data   *recordData
+
+	due     time.Time // the next look; zero for none
+	isDue   bool      // the record's due time has passed
+	saved   bool
+	intent  *order   // the order a change is about to be sent for
+	library shelf    // everything the server has: decides on work, never shown
+	visible *shelf   // what the person who asked can see, once read
+	trouble []string // what to tell those who approve
+}
+
+func (j *job) mediaType() string { return j.record.GetTitle().GetMediaType() }
+
+func (j *job) pending() bool { return j.record.GetApproval() == pendingApproval }
+
+// later asks to look again after d. The earliest wins.
+func (j *job) later(d time.Duration) { j.at(j.now().Add(d)) }
+
+func (j *job) at(when time.Time) {
+	if j.due.IsZero() || when.Before(j.due) {
+		j.due = when
+	}
+}
+
+func (j *job) run(ctx context.Context) error {
+	if j.data.End != nil {
+		return j.finishEnded(ctx)
+	}
+	facts, err := j.host.LibraryFacts(ctx, []*pluginv1.RequestTitle{j.record.GetTitle()})
+	if err != nil {
+		return fmt.Errorf("reading the library: %w", err)
+	}
+	if len(facts) != 1 {
+		return errors.New("the library did not answer for the title")
+	}
+	j.library = newShelf(facts[0], j.now())
+	for _, o := range j.data.Orders {
+		for _, p := range o.Parts {
+			if err := j.compare(ctx, o, p, nil); err != nil {
+				return err
+			}
+		}
+	}
+
+	switch {
+	case !j.data.open():
+	case j.pending():
+		j.tell(ctx, "approvers", "submitted", "submitted", quoted(j.record.GetTitle())+" was requested"+j.versionWords()+" and waits for approval.")
+	default:
+		if j.record.GetApproval() == pluginv1.RequestApproval_REQUEST_APPROVAL_GRANTED {
+			j.tell(ctx, "requester", "approved", "approved", "Your request for "+quoted(j.record.GetTitle())+" was approved.")
+		}
+		for _, o := range j.data.Orders {
+			if !o.open() {
+				continue
+			}
+			if err := j.follow(ctx, o); err != nil {
+				return err
+			}
+		}
+	}
+	j.announce(ctx)
+	if !j.changed() {
+		return nil
+	}
+	return j.save(ctx, j.due)
+}
+
+// changed reports whether there is anything to write. Saving nothing new would
+// get in the way of another process that is at work on the record.
+func (j *job) changed() bool {
+	old := j.record.GetDueAt()
+	if j.isDue && old != nil && old.AsTime().Equal(j.due) {
+		j.due = j.due.Add(time.Second) // this server's clock is behind
+	}
+	same := old == nil && j.due.IsZero() || old != nil && old.AsTime().Equal(j.due.Truncate(time.Microsecond))
+	return !same || !j.drawnAs(j.record)
+}
+
+// compare sets a part by what the library holds. unit is the service's answer
+// when there is one.
+func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) error {
+	key := partKey{j.mediaType(), o.Version, p.Season}
+	any := p.AnyFile || o.Version == standard && (!j.settings.offers4K(j.mediaType()) || unit != nil && unit.UHD)
+	have, missing := j.library.count(key, any)
+	// The service can know that no more episodes can be had than are there.
+	arrived := have > 0 && (missing == 0 || unit != nil && unit.State == arr.OnDisk && have >= unit.Files)
+	switch p.State {
+	case partDone:
+		if have == 0 {
+			p.State, p.View = partLost, lostView("It was deleted from the library.")
+		}
+		return nil // more episodes airing later do not undo a delivery
+	case partLost:
+		if arrived {
+			p.State, p.AnyFile, p.View = partDone, any, availableView
+		}
+		return nil
+	case partGone:
+		return nil
+	}
+	if !arrived {
+		return nil
+	}
+	if seen, err := j.canSee(ctx, key, any); err != nil {
+		return err
+	} else if !seen {
+		// Saying "available" would tell them of a library they cannot open.
+		p.View = view{Phase: attention, Label: "Needs attention", Reason: "An administrator has to look at this request."}
+		j.trouble = append(j.trouble, "is in a library that the person who asked cannot open")
+		j.later(whileUnreleased)
+		return nil
+	}
+	*p = part{Season: p.Season, State: partDone, AnyFile: any, View: availableView}
+	return nil
+}
+
+var availableView = view{Phase: done, Label: "Available"}
+
+func lostView(detail string) view { return view{Phase: removed, Label: "Removed", Detail: detail} }
+
+// canSee reports whether the person who asked can see any of the part.
+func (j *job) canSee(ctx context.Context, key partKey, any bool) (bool, error) {
+	if j.visible == nil {
+		facts, err := j.host.LibraryFactsFor(ctx, j.record.GetAccountId(), j.record.GetProfileId(), []*pluginv1.RequestTitle{j.record.GetTitle()})
+		if err != nil {
+			return false, fmt.Errorf("reading the requester's library: %w", err)
+		}
+		if len(facts) != 1 {
+			return false, errors.New("the library did not answer for the title")
+		}
+		seen := newShelf(facts[0], j.now())
+		j.visible = &seen
+	}
+	have, _ := j.visible.count(key, any)
+	return have > 0, nil
+}
+
+// hidden reports a part that is in the library where the requester cannot see
+// it. Ordering it would download it again.
+func (j *job) hidden(o *order, p *part) bool {
+	if j.visible == nil || p.State != open {
+		return false
+	}
+	return j.library.complete(partKey{j.mediaType(), o.Version, p.Season}, o.Version == standard && !j.settings.offers4K(j.mediaType()))
+}
+
+// follow takes an order as far as it can go now: it asks the service, makes
+// the changes that are missing one at a time, and says when to look again.
+func (j *job) follow(ctx context.Context, o *order) error {
+	var wanted []*part
+	for _, p := range o.Parts {
+		if p.State == open && !j.hidden(o, p) {
+			wanted = append(wanted, p)
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+	if o.inFlight(j.now()) {
+		j.at(o.Note.SentAt.Add(settleTime))
+		return nil
+	}
+	if !o.Refused.IsZero() && j.now().Before(o.Refused.Add(refusalPause(o.Refusals))) {
+		j.at(o.Refused.Add(refusalPause(o.Refusals)))
+		return nil
+	}
+
+	in := slotFor(j.mediaType(), o.Version)
+	kind := arr.KindLabel(in.kind)
+	found := j.settings.service(j.mediaType(), o.Version)
+	if found == nil {
+		j.block(wanted, "No "+in.name+" server is set up.", "")
+		return nil
+	}
+	// The IDs in the note belong to the server the order went to. Another one
+	// is asked without them, and the note stays until it has the title.
+	note, fresh := &o.Note, arr.OrderNote{}
+	moved := o.Server != "" && o.Server != found.address()
+	if moved {
+		note = &fresh
+	}
+	client, err := j.client(in, found)
+	if err != nil {
+		j.outage(o, wanted, kind, err)
+		return nil
+	}
+	request := j.request(o, wanted)
+
+	before := j.due
+	for range maxWrites {
+		j.due = before // each look says anew when the next one is
+		report, write, err := client.Plan(ctx, request, note)
+		if blocked, ok := errors.AsType[*arr.BlockedError](err); ok {
+			j.block(wanted, blocked.Reason, blocked.Detail)
+			return nil
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			j.markDown(in, err)
+			j.outage(o, wanted, kind, err)
+			return nil
+		}
+		o.Failures = 0
+		if report.Gone {
+			j.gone(wanted, kind)
+			return nil
+		}
+		if moved && write != nil && write.Name == arr.WriteAdd {
+			// Not a deletion, and the other server may still deliver it.
+			j.block(wanted, "The "+in.name+" server was changed and does not have this title.", "")
+			return nil
+		}
+		if moved {
+			o.Note, note, moved = fresh, &o.Note, false
+		}
+		if note.EntryID != 0 {
+			o.Server = found.address()
+		}
+		if err := j.apply(ctx, o, wanted, report, kind, found.SearchOnAdd); err != nil {
+			return err
+		}
+		if write == nil || !o.open() {
+			return nil
+		}
+
+		// Whoever finds the note after a crash looks the order up before
+		// sending it again, and not before this write is over.
+		server := o.Server
+		o.Note.Begin(write, j.now())
+		o.Server, j.intent = found.address(), o
+		if err := j.save(ctx, o.Note.SentAt.Add(settleTime)); err != nil {
+			return err
+		}
+		if j.intent == nil {
+			return errStale // the host stopped it; look at the record again
+		}
+		j.intent = nil
+		if err := j.send(ctx, o, write, wanted, kind); err != nil {
+			if o.Note.Sent == "" && o.Note.EntryID == 0 {
+				o.Server = server // nothing of it is there
+			}
+			return nil //nolint:nilerr // send has said when to look again
+		}
+	}
+	j.later(time.Minute) // the service does not keep what it is told
+	return nil
+}
+
+// gone ends parts whose title someone deleted from the service. Files it had
+// may stay behind, so those get time to be found.
+func (j *job) gone(wanted []*part, kind string) {
+	for _, p := range wanted {
+		if !p.OnDiskAt.IsZero() {
+			if p.LostAt.IsZero() {
+				p.LostAt = j.now()
+			}
+			if j.now().Sub(p.LostAt) < goneGrace {
+				j.later(10 * time.Minute)
+				continue
+			}
+		}
+		p.State, p.View = partGone, view{Phase: ended, Label: "Removed from " + kind}
+	}
+}
+
+func (j *job) request(o *order, wanted []*part) arr.Order {
+	title := j.record.GetTitle()
+	out := arr.Order{UHD: o.Version == uhd, Request: arr.Request{
+		MediaType: arr.MediaType(title.GetMediaType()), TMDBID: number(title, "tmdb"), Title: title.GetName(), Year: int(title.GetYear()),
+	}}
+	if tvdb := number(title, "tvdb"); tvdb > 0 {
+		out.TVDBID = &tvdb
+	}
+	for _, p := range wanted {
+		if p.Season != arr.WholeTitle {
+			out.Seasons = append(out.Seasons, p.Season)
+		}
+	}
+	out.SeasonDetails = j.library.seasonDetails(out.Seasons)
+	return out
+}
+
+var errNotSent = errors.New("the write did not succeed")
+
+// send makes one change. An error means the order can not go on now.
+func (j *job) send(ctx context.Context, o *order, write *arr.Write, wanted []*part, kind string) error {
+	writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	err := write.Do(writeCtx)
+	if err == nil {
+		o.Note.Finish(write)
+		o.Refused, o.Refusals = time.Time{}, 0
+		return nil
+	}
+	message, exists, refused := arr.Refused(err)
+	switch {
+	case exists:
+		o.Note.Abort() // someone else added it just now
+		return nil
+	case refused:
+		o.Note.Abort()
+		o.Refused, o.Refusals = j.now(), o.Refusals+1
+		j.at(o.Refused.Add(refusalPause(o.Refusals)))
+		for _, p := range wanted {
+			p.View = view{Phase: attention, Label: "Needs attention", Reason: kind + " turned the request down. An administrator has to look at it."}
+		}
+		if message == "" {
+			message = "no reason given"
+		}
+		j.trouble = append(j.trouble, "was turned down by "+kind+": "+message)
+		return errNotSent
+	}
+	// It may have arrived. The note stays, and the due time already saved.
+	slog.WarnContext(ctx, "the outcome of a change is unknown", "request", j.record.GetId(), "service", kind, "change", write.Name, "error", err)
+	j.at(o.Note.SentAt.Add(settleTime))
+	return errNotSent
+}
+
+// refusalPause doubles, from an hour to a day.
+func refusalPause(refusals int) time.Duration {
+	return min(whileStuck<<min(max(refusals-1, 0), 5), longestRefusal)
+}
+
+// apply shows what the service says and compares it with the library.
+func (j *job) apply(ctx context.Context, o *order, wanted []*part, report arr.Report, kind string, searches bool) error {
+	for _, p := range wanted {
+		unit, ok := report.Units[p.Season]
+		if !ok || p.State != open {
+			continue
+		}
+		if err := j.compare(ctx, o, p, &unit); err != nil {
+			return err
+		}
+		if p.State != open || j.hidden(o, p) {
+			continue
+		}
+		p.View = describe(unit, kind, searches, j.mediaType() == series)
+		if unit.State == arr.OnDisk {
+			if p.OnDiskAt.IsZero() {
+				p.OnDiskAt = j.now()
+			}
+			p.LostAt = time.Time{}
+			j.awaitScan(p, kind)
+			continue
+		}
+		if !p.OnDiskAt.IsZero() && unit.Files == 0 {
+			if p.LostAt.IsZero() {
+				p.LostAt = j.now()
+			}
+			if j.now().Sub(p.LostAt) >= lostGrace {
+				p.State, p.View = partLost, lostView("The file was deleted before it reached the library.")
+				continue
+			}
+			j.at(p.LostAt.Add(lostGrace))
+		}
+		j.pace(p, unit)
+	}
+	return nil
+}
+
+// awaitScan waits for a downloaded file to appear in the library.
+func (j *job) awaitScan(p *part, kind string) {
+	waited := j.now().Sub(p.OnDiskAt)
+	switch {
+	case waited >= scanPatience:
+		p.View = view{Phase: attention, Label: "Not in the library", Reason: kind + " has the files, but Silo has not found them."}
+		j.trouble = append(j.trouble, "was downloaded, but Silo does not find it. Check that Silo can see "+kind+"'s folder")
+		j.later(whileStuck)
+	case waited >= 30*time.Minute:
+		j.later(15 * time.Minute)
+	default:
+		j.later(time.Minute)
+	}
+}
+
+// pace says when to look at a part again: often while something moves, rarely
+// while nothing can.
+func (j *job) pace(p *part, unit arr.Unit) {
+	if unit.State == arr.Wanted || unit.State == arr.Retrying {
+		if p.WantedAt.IsZero() {
+			p.WantedAt = j.now()
+		}
+	} else if unit.State != arr.Pending {
+		p.WantedAt = time.Time{}
+	}
+	switch unit.State {
+	case arr.Pending:
+		j.later(soon)
+	case arr.Downloading:
+		j.later(whileDownloading)
+	case arr.Wanted, arr.Retrying:
+		switch waited := j.now().Sub(p.WantedAt); {
+		case waited < 10*time.Minute:
+			j.later(time.Minute)
+		case waited < 24*time.Hour:
+			j.later(10 * time.Minute)
+		default:
+			j.later(time.Hour)
+		}
+	case arr.Unreleased, arr.Unlisted:
+		wait := whileUnreleased
+		if until := unit.Next.Sub(j.now()); until > 0 {
+			wait = min(wait, max(until, 10*time.Minute))
+		}
+		j.later(wait)
+	case arr.Failed, arr.Unmonitored:
+		j.later(whileDownloading * 10)
+	default:
+		j.later(whileStuck)
+	}
+}
+
+// block shows that someone has to step in. Nothing is sent, and the order goes
+// on by itself once the cause is gone.
+func (j *job) block(wanted []*part, reason, detail string) {
+	for _, p := range wanted {
+		p.View = view{Phase: attention, Label: "Needs attention", Reason: clipText(reason)}
+	}
+	if detail == "" {
+		detail = reason
+	}
+	j.trouble = append(j.trouble, "needs attention: "+detail)
+	j.later(whileStuck)
+}
+
+// outage waits for a service that does not answer. It says nothing about the
+// title, so what the service knows of stays as it was shown.
+func (j *job) outage(o *order, wanted []*part, kind string, err error) {
+	o.Failures++
+	j.later(min(time.Minute<<min(o.Failures-1, 5), longestOutage))
+	if o.sent() {
+		return
+	}
+	for _, p := range wanted {
+		p.View = view{Phase: working, Label: "Waiting for " + kind}
+		if unavailable, ok := errors.AsType[*arr.UnavailableError](err); ok {
+			p.View.Detail = unavailable.Reason
+		}
+	}
+}
+
+// announce tells people what this look has found. The host sends each key
+// once, and it is asked before the save: a crash in between repeats the look.
+func (j *job) announce(ctx context.Context) {
+	title := quoted(j.record.GetTitle())
+	attempt := strconv.Itoa(j.data.Attempt)
+	for _, o := range j.data.Orders {
+		all := func(states ...partState) bool {
+			return !slices.ContainsFunc(o.Parts, func(p *part) bool { return !slices.Contains(states, p.State) })
+		}
+		switch {
+		case j.pending():
+		case all(partDone):
+			text := title + " is available"
+			if o.Version == uhd {
+				text += " in 4K"
+			}
+			j.tell(ctx, "requester", "available", "available:"+o.Version, text+".")
+		case all(partGone):
+			j.tell(ctx, "requester", "failed", "gone:"+o.Version+":"+attempt, title+" was removed from "+arr.KindLabel(slotFor(j.mediaType(), o.Version).kind)+" before it arrived.")
+		}
+	}
+	for _, text := range j.trouble {
+		// The same trouble is told once per attempt, not once per look.
+		j.tell(ctx, "approvers", "failed", "trouble:"+attempt+":"+clip(text, 120), title+" "+text+endOf(text))
+	}
+}
+
+func endOf(text string) string {
+	if last := text[len(text)-1]; last == '.' || last == '!' || last == '?' {
+		return ""
+	}
+	return "."
+}
+
+// tell sends a notification. A record must not stay behind because nobody
+// could be told, so a failure is only logged.
+func (j *job) tell(ctx context.Context, audience, kind, key, text string) {
+	key = clip(key, 100)
+	if slices.Contains(j.data.Told, key) {
+		return
+	}
+	if err := j.host.Notify(ctx, &pluginv1.NotifyRequestRequest{
+		RecordId: j.record.GetId(), Audience: audience, Kind: kind, Text: clipText(text), DedupeKey: key,
+	}); err != nil {
+		slog.WarnContext(ctx, "a notification was not sent", "request", j.record.GetId(), "kind", kind, "error", err)
+		return
+	}
+	j.data.Told = append(j.data.Told, key)
+	if extra := len(j.data.Told) - maxTold; extra > 0 {
+		j.data.Told = slices.Delete(j.data.Told, 0, extra) // the host still knows them
+	}
+}
+
+const maxTold = 50
+
+func (j *job) versionWords() string {
+	if len(j.data.Orders) > 1 {
+		return " in Standard and 4K"
+	}
+	if j.data.Orders[0].Version == uhd {
+		return " in 4K"
+	}
+	return ""
+}
+
+// finishEnded tells the person that their request was declined.
+func (j *job) finishEnded(ctx context.Context) error {
+	if j.data.End.Kind == endDeclined {
+		text := "Your request for " + quoted(j.record.GetTitle()) + " was declined."
+		if j.data.End.Reason != "" {
+			text += " " + j.data.End.Reason
+		}
+		j.tell(ctx, "requester", "declined", "declined:"+strconv.Itoa(j.data.Attempt), text)
+	}
+	if j.record.GetDueAt() == nil {
+		return nil
+	}
+	return j.save(ctx, time.Time{})
+}
+
+// save writes the record as data has it. When the host rules that the request
+// may not go on, it saves that instead, and the caller finds it in data.End or
+// in pending.
+func (j *job) save(ctx context.Context, due time.Time) error {
+	for range 3 {
+		if err := j.data.render(j.record, j.pending()); err != nil {
+			return err
+		}
+		if j.record.GetPhase() == ended && j.data.End == nil {
+			// Every part left the service before it arrived.
+			j.data.End = &ending{Kind: endGone, Reason: j.record.GetReason()}
+			if err := j.data.render(j.record, false); err != nil {
+				return err
+			}
+		}
+		j.record.DueAt = nil
+		if !due.IsZero() && (j.data.open() && j.data.End == nil) {
+			j.record.DueAt = timestamppb.New(due)
+		}
+		written, problem, err := j.host.Commit(ctx, update(j.record), "")
+		if err != nil {
+			return err
+		}
+		switch problem.GetCode() {
+		case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_UNSPECIFIED:
+			j.record, j.saved = written[0], true
+			return nil
+		case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_STALE:
+			return errStale
+		case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_PERMISSION:
+			j.data.End = &ending{Kind: endAccess, Reason: "The person who asked may not request this any more."}
+			j.dropIntent()
+		case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_APPROVAL:
+			if !j.data.open() {
+				// It is there, but nobody approved it: the host does not take
+				// that as delivered.
+				j.data.End = &ending{Kind: endAvailable, Reason: "It was added to the library before anyone approved the request."}
+				continue
+			}
+			j.record.Approval = pendingApproval
+			due = time.Time{}
+			j.dropIntent()
+		default:
+			return fmt.Errorf("saving request %s: %s", j.record.GetId(), problem.GetCode())
+		}
+	}
+	return fmt.Errorf("saving request %s: the host keeps refusing it", j.record.GetId())
+}
+
+// dropIntent takes back a change that will not be sent.
+func (j *job) dropIntent() {
+	if j.intent != nil {
+		j.intent.Note.Abort()
+		j.intent = nil
+	}
+}
+
+// drawnAs reports whether the record already shows and holds what data says.
+func (j *job) drawnAs(record *pluginv1.RequestRecord) bool {
+	next := &pluginv1.RequestRecord{Title: record.GetTitle()}
+	if err := j.data.render(next, j.pending()); err != nil {
+		return false
+	}
+	return string(next.GetData()) == string(record.GetData()) && next.GetPhase() == record.GetPhase() && next.GetLabel() == record.GetLabel()
+}

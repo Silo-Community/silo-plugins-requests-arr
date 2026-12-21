@@ -1,0 +1,410 @@
+package requests
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/requestsystem"
+
+	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr"
+)
+
+const (
+	waiting   = pluginv1.RequestPhase_REQUEST_PHASE_WAITING
+	working   = pluginv1.RequestPhase_REQUEST_PHASE_WORKING
+	attention = pluginv1.RequestPhase_REQUEST_PHASE_ATTENTION
+	done      = pluginv1.RequestPhase_REQUEST_PHASE_DONE
+	ended     = pluginv1.RequestPhase_REQUEST_PHASE_ENDED
+	removed   = pluginv1.RequestPhase_REQUEST_PHASE_REMOVED
+
+	pendingApproval = pluginv1.RequestApproval_REQUEST_APPROVAL_PENDING
+)
+
+const dataVersion = 1
+
+// recordData is the private data of a record. What people see of a record is
+// always drawn from it, see render.
+type recordData struct {
+	Version int      `json:"v"`
+	Origin  string   `json:"origin,omitempty"`
+	Orders  []*order `json:"orders"`
+	End     *ending  `json:"end,omitempty"`
+	// Attempt counts how often a person tried again. It keeps a notification
+	// about the new attempt apart from one about the last.
+	Attempt int `json:"attempt,omitempty"`
+	// Told are the keys of the notifications that were sent.
+	Told []string `json:"told,omitempty"`
+}
+
+// order is one version of the title, at one service.
+type order struct {
+	Version string `json:"version"`
+	// Server is the address the order went to. An entry ID means nothing at
+	// another one.
+	Server string        `json:"server,omitempty"`
+	Note   arr.OrderNote `json:"note"`
+	Parts  []*part       `json:"parts"`
+	// Refused is when the service last turned the order down.
+	Refused  time.Time `json:"refused,omitzero"`
+	Refusals int       `json:"refusals,omitempty"`
+	// Failures counts how often in a row the service could not be reached.
+	Failures int `json:"failures,omitempty"`
+}
+
+// part is what a person follows on its own: a movie, a series or one season.
+type part struct {
+	Season int       `json:"season"` // arr.WholeTitle for a movie or whole series
+	State  partState `json:"state,omitempty"`
+	// AnyFile: a 4K file counts for this Standard part.
+	AnyFile bool `json:"any_file,omitempty"`
+	// OnDiskAt is when the service first had the files, LostAt when they were
+	// first found missing after that, and WantedAt when a search began.
+	OnDiskAt time.Time `json:"on_disk_at,omitzero"`
+	LostAt   time.Time `json:"lost_at,omitzero"`
+	WantedAt time.Time `json:"wanted_at,omitzero"`
+	View     view      `json:"view"`
+}
+
+type partState string
+
+const (
+	open     partState = ""
+	partDone partState = "done"
+	partLost partState = "removed" // was delivered or downloaded, and deleted since
+	partGone partState = "gone"    // removed from Radarr or Sonarr before it was delivered
+)
+
+// view is what a part shows. It stays as it is while a service is down.
+type view struct {
+	Phase  pluginv1.RequestPhase `json:"phase"`
+	Label  string                `json:"label"`
+	Detail string                `json:"detail,omitempty"`
+	Reason string                `json:"reason,omitempty"`
+	Done   int64                 `json:"done,omitempty"`
+	Total  int64                 `json:"total,omitempty"`
+}
+
+// ending is why a record ended.
+type ending struct {
+	Kind   endKind `json:"kind"`
+	Reason string  `json:"reason,omitempty"`
+}
+
+type endKind string
+
+const (
+	endCancelled endKind = "cancelled"
+	endDeclined  endKind = "declined"
+	endGone      endKind = "gone"
+	endAccess    endKind = "access"
+	endAvailable endKind = "available" // the title was there before anyone approved it
+)
+
+func (e *ending) label(kind string) string {
+	switch e.Kind {
+	case endDeclined:
+		return "Declined"
+	case endGone:
+		return "Removed from " + kind
+	case endAccess:
+		return "Stopped"
+	case endAvailable:
+		return "Available"
+	}
+	return "Cancelled"
+}
+
+func newData(origin string, versions []string, seasons []int) *recordData {
+	data := &recordData{Version: dataVersion, Origin: origin}
+	if len(seasons) == 0 {
+		seasons = []int{arr.WholeTitle}
+	}
+	for _, version := range versions {
+		o := &order{Version: version}
+		for _, season := range seasons {
+			o.Parts = append(o.Parts, &part{Season: season, View: requested})
+		}
+		data.Orders = append(data.Orders, o)
+	}
+	return data
+}
+
+func decodeData(record *pluginv1.RequestRecord) (*recordData, error) {
+	var data recordData
+	if err := json.Unmarshal(record.GetData(), &data); err != nil {
+		return nil, fmt.Errorf("request %s: reading its data: %w", record.GetId(), err)
+	}
+	if data.Version != dataVersion {
+		return nil, fmt.Errorf("request %s was written by another version of this plugin (%d)", record.GetId(), data.Version)
+	}
+	return &data, nil
+}
+
+func (o *order) open() bool {
+	return slices.ContainsFunc(o.Parts, func(p *part) bool { return p.State == open })
+}
+
+// sent reports whether the service may know about the order.
+func (o *order) sent() bool { return o.Note.EntryID != 0 || o.Note.Sent != "" }
+
+// inFlight reports a change that may still be on its way. Another process can
+// be sending it, or have died doing so.
+func (o *order) inFlight(now time.Time) bool {
+	added := o.Note.Sent == arr.WriteAdd && o.Note.EntryID != 0
+	return o.Note.Sent != "" && !added && now.Before(o.Note.SentAt.Add(settleTime))
+}
+
+func (d *recordData) parts() []*part {
+	var out []*part
+	for _, o := range d.Orders {
+		out = append(out, o.Parts...)
+	}
+	return out
+}
+
+func (d *recordData) open() bool {
+	return slices.ContainsFunc(d.Orders, (*order).open)
+}
+
+func (d *recordData) sent() bool {
+	return slices.ContainsFunc(d.Orders, (*order).sent)
+}
+
+// partKey names a part across records.
+type partKey struct {
+	mediaType string
+	version   string
+	season    int
+}
+
+// titleKey names a title in unique keys. Silo's main ID comes first, so two
+// requests use the same one.
+func titleKey(title *pluginv1.RequestTitle) string {
+	for _, provider := range []string{"tmdb", "tvdb", "imdb"} {
+		if id := title.GetExternalIds()[provider]; id != "" {
+			return title.GetMediaType() + ":" + provider + ":" + id
+		}
+	}
+	return ""
+}
+
+func uniqueKey(title *pluginv1.RequestTitle, version string, season int) string {
+	key := titleKey(title) + ":" + version
+	if season != arr.WholeTitle {
+		key += fmt.Sprintf(":s%d", season)
+	}
+	return key
+}
+
+// render writes everything people see of the record, and what the host needs
+// to rule on it. pending is whether the record waits for approval.
+func (d *recordData) render(record *pluginv1.RequestRecord, pending bool) error {
+	raw, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	if len(raw) > requestsystem.MaxDataBytes {
+		return errors.New("the request's data is too large")
+	}
+	record.Data = raw
+	kind := arr.KindLabel(slotFor(record.GetTitle().GetMediaType(), standard).kind)
+	record.Permissions = nil
+	record.UniqueKeys = nil
+	record.Parts = nil
+	for _, o := range d.Orders {
+		if o.Version == uhd {
+			record.Permissions = []string{requestsystem.Permission4K}
+		}
+		for _, p := range o.Parts {
+			shown := p.View
+			if pending && p.State == open {
+				shown = view{Phase: waiting, Label: "Waiting for approval"}
+			}
+			record.Parts = append(record.Parts, &pluginv1.RequestPart{
+				Label: d.partLabel(o.Version, p.Season), Phase: shown.Phase, Detail: shown.partDetail(), Done: shown.Done, Total: shown.Total,
+			})
+			if p.State == open {
+				record.UniqueKeys = append(record.UniqueKeys, uniqueKey(record.GetTitle(), o.Version, p.Season))
+			}
+		}
+	}
+	record.Phase, record.Label, record.Detail, record.Reason = d.summary(kind)
+	switch {
+	case d.End != nil:
+		record.Phase, record.Label, record.Detail, record.Reason = ended, d.End.label(kind), "", d.End.Reason
+		if d.End.Kind == endCancelled && d.sent() {
+			record.Detail = kind + " keeps the title and may still download it."
+		}
+	case pending:
+		record.Phase, record.Label, record.Detail, record.Reason = waiting, "Waiting for approval", "", ""
+	}
+	if !requestsystem.OpenPhase(record.Phase) {
+		record.UniqueKeys = nil
+	}
+	record.Actions = d.actions(kind, record.Phase, pending)
+	return nil
+}
+
+func (d *recordData) partLabel(version string, season int) string {
+	name := versionName(version)
+	switch {
+	case season == arr.WholeTitle:
+		return name
+	case season == 0:
+		if len(d.Orders) > 1 || version != standard {
+			return "Specials (" + name + ")"
+		}
+		return "Specials"
+	case len(d.Orders) > 1 || version != standard:
+		return fmt.Sprintf("Season %d (%s)", season, name)
+	}
+	return fmt.Sprintf("Season %d", season)
+}
+
+// partDetail is a part's one line of text. A part has no label of its own for
+// its state, so the label leads.
+func (v view) partDetail() string {
+	text := v.Detail
+	if v.Reason != "" {
+		text = v.Reason
+	}
+	if text == "" {
+		return v.Label
+	}
+	return v.Label + ". " + text
+}
+
+// summary draws the record's own line from its parts: the one that needs a
+// person first, then the one that is furthest along.
+func (d *recordData) summary(kind string) (phase pluginv1.RequestPhase, label, detail, reason string) {
+	rank := func(v view) int {
+		switch {
+		case v.Phase == attention:
+			return 4
+		case v.Phase == working && v.Total > 0:
+			return 3
+		case v.Phase == working:
+			return 2
+		}
+		return 1
+	}
+	var lead *part
+	var leadLabel string
+	counts := map[partState]int{}
+	var lost, gone []string
+	total := 0
+	for _, o := range d.Orders {
+		for _, p := range o.Parts {
+			total++
+			counts[p.State]++
+			name := d.partLabel(o.Version, p.Season)
+			switch p.State {
+			case partLost:
+				lost = append(lost, name)
+			case partGone:
+				gone = append(gone, name)
+			}
+			if p.State == open && (lead == nil || rank(p.View) > rank(lead.View)) {
+				lead, leadLabel = p, name
+			}
+		}
+	}
+	var missing []string
+	if len(lost) > 0 {
+		missing = append(missing, joinWords(lost)+" "+plural(len(lost), "was", "were")+" deleted.")
+	}
+	if len(gone) > 0 {
+		missing = append(missing, joinWords(gone)+" "+plural(len(gone), "was", "were")+" removed from "+kind+".")
+	}
+	switch {
+	case lead != nil:
+		detail, reason = lead.View.Detail, lead.View.Reason
+		if total > 1 {
+			if detail != "" {
+				detail = leadLabel + ": " + detail
+			}
+			if reason != "" {
+				reason = leadLabel + ": " + reason
+			}
+			if counts[partDone] > 0 {
+				detail = strings.TrimSpace(fmt.Sprintf("%d of %d are available. ", counts[partDone], total) + detail)
+			}
+		}
+		return lead.View.Phase, lead.View.Label, detail, reason
+	case counts[partDone] > 0:
+		return done, "Available", strings.Join(missing, " "), ""
+	case counts[partLost] > 0:
+		return removed, "Removed", "It was deleted. You can request it again.", ""
+	}
+	return ended, "Removed from " + kind, "", removedReason(kind)
+}
+
+func removedReason(kind string) string {
+	return "Someone removed it from " + kind + " before it arrived."
+}
+
+const (
+	actApprove = "approve"
+	actDecline = "decline"
+	actCancel  = "cancel"
+	actRetry   = "retry"
+)
+
+// actions are what a person can do with the record in this state. Silo drops
+// those that are not theirs to take.
+func (d *recordData) actions(kind string, phase pluginv1.RequestPhase, pending bool) []*pluginv1.RequestAction {
+	// Sending an order again is up to whoever may approve one.
+	retry := &pluginv1.RequestAction{
+		Id: actRetry, Kind: pluginv1.RequestActionKind_REQUEST_ACTION_KIND_RETRY, Label: "Try again", Style: "primary",
+		Permission: requestsystem.PermissionApprove,
+	}
+	cancel := &pluginv1.RequestAction{
+		Id: actCancel, Kind: pluginv1.RequestActionKind_REQUEST_ACTION_KIND_CANCEL, Label: "Cancel request", Style: "danger",
+		ConfirmText: "Cancel this request?",
+	}
+	if d.sent() {
+		cancel.ConfirmText = "Cancel this request? " + kind + " keeps the title and may still download it."
+	}
+	switch {
+	case d.End != nil:
+		if d.End.Kind == endGone || d.End.Kind == endAccess {
+			return []*pluginv1.RequestAction{retry}
+		}
+		return nil
+	case pending:
+		return []*pluginv1.RequestAction{
+			{Id: actApprove, Kind: pluginv1.RequestActionKind_REQUEST_ACTION_KIND_APPROVE, Label: "Approve", Style: "primary"},
+			{Id: actDecline, Kind: pluginv1.RequestActionKind_REQUEST_ACTION_KIND_DECLINE, Label: "Decline", Style: "danger", NeedsInput: true},
+			cancel,
+		}
+	case phase == attention:
+		return []*pluginv1.RequestAction{retry, cancel}
+	case requestsystem.OpenPhase(phase):
+		return []*pluginv1.RequestAction{cancel}
+	}
+	return nil
+}
+
+// again forgets what went wrong, so the next look at the service starts over:
+// an entry that is there is monitored and searched again, a missing one added.
+func (d *recordData) again() {
+	d.End = nil
+	d.Attempt++
+	for _, o := range d.Orders {
+		stuck := false
+		for _, p := range o.Parts {
+			if p.State == partGone || p.State == open && p.View.Phase == attention {
+				stuck = true
+				*p = part{Season: p.Season, View: requested}
+			}
+		}
+		if stuck {
+			*o = order{Version: o.Version, Parts: o.Parts}
+		}
+	}
+}
