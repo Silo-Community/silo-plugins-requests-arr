@@ -147,7 +147,9 @@ func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) er
 	arrived := have > 0 && (missing == 0 || unit != nil && unit.State == arr.OnDisk && have >= unit.Files)
 	switch p.State {
 	case partDone:
-		if have == 0 {
+		// Silo sends another event once it is sure that a copy is gone. Until
+		// then a better one may be about to take its place.
+		if have == 0 && !j.library.facts.GetSettling() {
 			p.State, p.View = partLost, lostView("It was deleted from the library.")
 		}
 		return nil // more episodes airing later do not undo a delivery

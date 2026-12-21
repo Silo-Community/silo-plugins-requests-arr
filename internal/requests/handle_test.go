@@ -240,6 +240,31 @@ func TestOnlyOneSeasonIsDeleted(t *testing.T) {
 	w.request(bob, arcane, nil, 1)
 }
 
+// The library says what is there right now. While a better file takes the place
+// of the old one, neither is there, and Silo says that it is not sure yet.
+func TestFileBeingReplacedIsNotDeleted(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, arcane, nil, 1, 2)
+	w.deliver()
+	w.inLibrary(arcane, seriesFacts(season(1, 1080)))
+
+	// Season 2 arrives while season 1 is being replaced.
+	settling := seriesFacts(season(2, 1080))
+	settling.Settling = true
+	w.inLibrary(arcane, settling)
+	w.shows(id, done, "Available")
+	if got := w.parts(id); !slices.Equal(got, []string{"Season 1: Available", "Season 2: Available"}) {
+		t.Errorf("parts = %q", got)
+	}
+	// Whoever misses it can ask for it in the meantime.
+	w.request(bob, arcane, nil, 1)
+
+	w.inLibrary(arcane, seriesFacts(season(2, 1080)))
+	if got := w.parts(id); !slices.Equal(got, []string{"Season 1: Removed. It was deleted from the library.", "Season 2: Available"}) {
+		t.Errorf("parts once the loss is certain = %q", got)
+	}
+}
+
 func TestOutageIsNoDeletion(t *testing.T) {
 	for name, intercept := range map[string]func(http.ResponseWriter, *http.Request) bool{
 		"no connection": down,
