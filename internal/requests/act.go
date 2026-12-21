@@ -245,13 +245,16 @@ func stringsOf(value *structpb.Value) []string {
 	return nil
 }
 
-var seasonRange = regexp.MustCompile(`^(\d{1,5})(?:-(\d{1,5}))?$`)
+var (
+	seasonRange = regexp.MustCompile(`^(\d{1,5})(?:-(\d{1,5}))?$`)
+	dash        = regexp.MustCompile(`\s*[-–]\s*`)
+)
 
 // parseSeasons reads "1, 3-5". Nothing means the whole series.
 func parseSeasons(texts []string) ([]int, error) {
 	var out []int
 	for _, text := range texts {
-		text = strings.NewReplacer("–", "-", " -", "-", "- ", "-").Replace(text)
+		text = dash.ReplaceAllString(text, "-")
 		for _, word := range strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == ';' || r == ' ' }) {
 			match := seasonRange.FindStringSubmatch(word)
 			if match == nil {

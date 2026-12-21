@@ -2,6 +2,7 @@ package requests
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -129,6 +130,23 @@ func TestEntryDeletedWhileWaiting(t *testing.T) {
 	}
 }
 
+func TestSeriesDeletedWhileWaiting(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, arcane, nil, 1, 2)
+	w.deliver()
+	w.inLibrary(arcane, seriesFacts(season(1, 1080)))
+	w.sonarr.Delete(arcTVDB)
+	w.pass(48 * time.Hour)
+	w.shows(id, done, "Available")
+	if got := w.record(id).Detail; got != "Season 2 was removed from Sonarr." {
+		t.Errorf("detail = %q", got)
+	}
+	if got := w.sonarr.Count(addSeries); got != 1 {
+		t.Fatalf("%d adds: the plugin ordered a removed series again by itself", got)
+	}
+	w.request(bob, arcane, nil, 2)
+}
+
 func TestEntryAndFileDeletedIsAddedFromScratch(t *testing.T) {
 	w := newWorld(t)
 	id := w.request(alice, dune, nil)
@@ -253,6 +271,26 @@ func TestOutageIsNoDeletion(t *testing.T) {
 			w.shows(id, working, "Downloaded")
 		})
 	}
+}
+
+func TestTheAPIKeyIsNotCarriedElsewhere(t *testing.T) {
+	w := newWorld(t)
+	asked := 0
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		asked++
+		_, _ = rw.Write([]byte("[]"))
+	}))
+	defer elsewhere.Close()
+	w.radarr.Intercept = func(rw http.ResponseWriter, r *http.Request) bool {
+		http.Redirect(rw, r, elsewhere.URL+r.URL.Path, http.StatusTemporaryRedirect)
+		return true
+	}
+	id := w.request(alice, dune, nil)
+	w.pass(time.Hour)
+	if asked != 0 {
+		t.Error("the plugin followed a redirect with its API key")
+	}
+	w.shows(id, waiting, "Waiting for Radarr")
 }
 
 func TestOrderWaitsForAServiceThatIsDown(t *testing.T) {
@@ -498,17 +536,23 @@ func TestSeriesWithOnlyATMDBNumber(t *testing.T) {
 }
 
 func TestMonitorMoviesOffNeverSearches(t *testing.T) {
-	for name, there := range map[string]bool{"new movie": false, "movie Radarr has": true} {
+	for name, test := range map[string]struct{ there, monitored bool }{
+		"new movie": {}, "movie Radarr has": {there: true}, "movie Radarr monitors": {there: true, monitored: true},
+	} {
 		t.Run(name, func(t *testing.T) {
 			w := newWorld(t)
 			w.configure(func(s settings) { s["radarr"].MonitorMovies = false })
-			if there {
-				w.radarr.Put(arrtest.Movie{TMDBID: 438631, Title: "Dune", Profile: arrtest.ProfileHD})
+			if test.there {
+				w.radarr.Put(arrtest.Movie{TMDBID: 438631, Title: "Dune", Profile: arrtest.ProfileHD, Monitored: test.monitored})
 			}
 			id := w.request(alice, dune, nil)
 			w.pass(24 * time.Hour)
-			w.shows(id, working, "Added to Radarr")
-			if got := w.radarr.Commands(); len(got) != 0 || w.radarr.Movie(438631).Monitored {
+			label := "Added to Radarr"
+			if test.monitored {
+				label = "Waiting for a release"
+			}
+			w.shows(id, working, label)
+			if got := w.radarr.Commands(); len(got) != 0 || w.radarr.Movie(438631).Monitored != test.monitored {
 				t.Errorf("searches = %v, monitored = %v", got, w.radarr.Movie(438631).Monitored)
 			}
 		})

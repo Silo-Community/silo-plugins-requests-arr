@@ -78,7 +78,10 @@ type fakeHost struct {
 	// stops the commit, one from the second loses the answer.
 	before, after func() error
 	commits       int
+	dead          bool // the plugin's process is gone: nothing reaches Silo
 }
+
+var errDead = errors.New("the process is gone")
 
 type hostRecord struct {
 	*pluginv1.RequestRecord
@@ -127,6 +130,9 @@ func sameTitle(a, b *pluginv1.RequestTitle) bool {
 func (h *fakeHost) GetRecords(_ context.Context, ids []string) ([]*pluginv1.RequestRecord, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.dead {
+		return nil, errDead
+	}
 	var out []*pluginv1.RequestRecord
 	for _, id := range ids {
 		if record := h.records[id]; record != nil {
@@ -139,6 +145,9 @@ func (h *fakeHost) GetRecords(_ context.Context, ids []string) ([]*pluginv1.Requ
 func (h *fakeHost) FindRecordsByTitle(_ context.Context, title *pluginv1.RequestTitle, openOnly bool) ([]*pluginv1.RequestRecord, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.dead {
+		return nil, errDead
+	}
 	var out []*pluginv1.RequestRecord
 	for _, record := range h.records {
 		if sameTitle(record.Title, title) && (!openOnly || requestsystem.OpenPhase(record.Phase)) {
@@ -177,6 +186,9 @@ func (h *fakeHost) LibraryFactsFor(_ context.Context, account, profile string, t
 func (h *fakeHost) Notify(_ context.Context, req *pluginv1.NotifyRequestRequest) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.dead {
+		return errDead
+	}
 	if err := requestsystem.ValidateNotification(req); err != nil {
 		h.t.Errorf("invalid notification: %v", err)
 	}

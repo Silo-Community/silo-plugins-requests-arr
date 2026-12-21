@@ -50,7 +50,6 @@ type job struct {
 	data   *recordData
 
 	due     time.Time // the next look; zero for none
-	isDue   bool      // the record's due time has passed
 	saved   bool
 	intent  *intent  // the change that is about to be sent
 	recheck bool     // the next save makes the request wait, see clear
@@ -134,9 +133,6 @@ func (j *job) run(ctx context.Context) error {
 // get in the way of another process that is at work on the record.
 func (j *job) changed() bool {
 	old := j.record.GetDueAt()
-	if j.isDue && old != nil && old.AsTime().Equal(j.due) {
-		j.due = j.due.Add(time.Second) // this server's clock is behind
-	}
 	same := old == nil && j.due.IsZero() || old != nil && old.AsTime().Equal(j.due.Truncate(time.Microsecond))
 	return !same || !j.drawnAs(j.record)
 }
@@ -283,7 +279,7 @@ func (j *job) follow(ctx context.Context, o *order) error {
 		if note.EntryID != 0 {
 			o.Server = found.address()
 		}
-		if err := j.apply(ctx, o, wanted, report, kind, found.SearchOnAdd); err != nil {
+		if err := j.apply(ctx, o, wanted, report, kind, found.searches(in)); err != nil {
 			return err
 		}
 		if write == nil || !o.open() {

@@ -1,0 +1,299 @@
+package requests
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/requestsystem"
+)
+
+func create(title *pluginv1.RequestTitle, seasons ...int32) *pluginv1.RequestActionRequest {
+	return &pluginv1.RequestActionRequest{Kind: kindCreate, Title: title, Seasons: seasons, Interactive: true}
+}
+
+func options(form *pluginv1.RequestForm, id string) []string {
+	for _, field := range form.GetFields() {
+		if field.GetId() == id {
+			var out []string
+			for _, option := range field.GetOptions() {
+				text := option.GetLabel()
+				if option.GetDisabledReason() != "" {
+					text += " (" + option.GetDisabledReason() + ")"
+				}
+				out = append(out, text)
+			}
+			return out
+		}
+	}
+	return nil
+}
+
+func TestTheFormAsksForVersionAndSeasons(t *testing.T) {
+	w := newWorld(t)
+	form := w.act(alice, create(arcane)).GetForm()
+	if form == nil || len(form.GetFields()) != 2 {
+		t.Fatalf("form = %v", form)
+	}
+	if got := options(form, fieldVersions); !slices.Equal(got, []string{"Standard", "4K"}) {
+		t.Errorf("versions = %v", got)
+	}
+	version := form.GetFields()[0]
+	if got := version.GetOptions()[1].GetPermission(); got != requestsystem.Permission4K {
+		t.Errorf("4K needs %q", got)
+	}
+	if got := stringsOf(version.GetDefaultValue()); !slices.Equal(got, []string{standard}) {
+		t.Errorf("default = %v, want Standard", got)
+	}
+
+	// What there is no choice in is not asked for.
+	w.configure(func(s settings) { delete(s, "radarr_4k") })
+	if resp := w.act(alice, create(dune)); resp.GetDone() == nil {
+		t.Errorf("a movie in one version was not requested at once: %v", resp)
+	}
+}
+
+func Test4KIsOnlyOfferedToThoseWhoMayHaveIt(t *testing.T) {
+	w := newWorld(t)
+	delete(w.host.grants[alice], requestsystem.Permission4K)
+	if got := options(w.act(alice, create(dune)).GetForm(), fieldVersions); !slices.Equal(got, []string{"Standard"}) {
+		t.Errorf("versions = %v", got)
+	}
+	resp := w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune, Values: values(fieldVersions, anys(uhd))})
+	if got := resp.GetRefused().GetMessage(); got != "You may not request 4K." {
+		t.Errorf("answer = %v", resp)
+	}
+	w.configure(func(s settings) { delete(s, "radarr_4k") })
+	resp = w.act(bob, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune, Values: values(fieldVersions, anys(uhd))})
+	if got := resp.GetInvalid().GetFieldErrors()[fieldVersions]; got != "4K can not be requested." {
+		t.Errorf("answer without a 4K server = %v", resp)
+	}
+}
+
+func TestPreviewWritesNothing(t *testing.T) {
+	w := newWorld(t)
+	w.configure(func(s settings) { delete(s, "radarr_4k") })
+	req := create(dune)
+	req.Preview = true
+	if resp := w.act(alice, req); resp.GetForm() == nil {
+		t.Errorf("answer = %v, want a form", resp)
+	}
+	w.host.grants[alice]["request"] = needsAsking
+	id := w.request(alice, arcane, nil)
+	for _, kind := range []pluginv1.RequestActionKind{kindApprove, kindDecline, kindCancel} {
+		if resp := w.act(boss, &pluginv1.RequestActionRequest{Kind: kind, RecordId: id, Preview: true}); resp.GetForm() == nil {
+			t.Errorf("preview of %v = %v, want a form", kind, resp)
+		}
+	}
+}
+
+func TestSeasonsFromTheForm(t *testing.T) {
+	for text, want := range map[string][]int32{
+		"1, 3-5": {1, 3, 4, 5}, "2 – 3": {2, 3}, "0": {0}, " 2,2 ;1": {1, 2}, "": nil,
+	} {
+		w := newWorld(t)
+		resp := w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: arcane, Interactive: true,
+			Values: values(fieldVersions, anys(standard), fieldSeasons, text)})
+		if resp.GetDone() == nil {
+			t.Errorf("%q: %v", text, resp)
+			continue
+		}
+		if got := w.record(resp.GetDone().GetRecordIds()[0]).Seasons; !slices.Equal(got, want) {
+			t.Errorf("%q became seasons %v, want %v", text, got, want)
+		}
+	}
+	for _, text := range []string{"all", "3-1", "1-2000000", "1-", "-3", "1-40"} {
+		w := newWorld(t)
+		resp := w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: arcane, Interactive: true,
+			Values: values(fieldVersions, anys(standard), fieldSeasons, text)})
+		if resp.GetInvalid().GetFieldErrors()[fieldSeasons] == "" {
+			t.Errorf("%q was taken: %v", text, resp)
+		}
+	}
+}
+
+func TestATitleIsRequestedOnce(t *testing.T) {
+	refusal := func(w *world, p person, title *pluginv1.RequestTitle, versions []string, seasons ...int32) string {
+		req := &pluginv1.RequestActionRequest{Kind: kindCreate, Title: title, Seasons: seasons}
+		if versions != nil {
+			req.Values = values(fieldVersions, anys(versions...))
+		}
+		return w.act(p, req).GetRefused().GetMessage()
+	}
+	w := newWorld(t)
+	w.request(alice, dune, nil)
+	if got := refusal(w, bob, dune, nil); got != "“Dune” (2021) is already requested." {
+		t.Errorf("same version: %q", got)
+	}
+	if got := options(w.act(bob, create(dune)).GetForm(), fieldVersions); !slices.Equal(got, []string{"Standard (Already requested)", "4K"}) {
+		t.Errorf("the form offers %v", got)
+	}
+	w.request(bob, dune, []string{uhd})
+	if got := refusal(w, boss, dune, []string{uhd}); got != "“Dune” (2021) is already requested in 4K." {
+		t.Errorf("same version: %q", got)
+	}
+	if got := w.act(boss, create(dune)).GetRefused().GetMessage(); got != "“Dune” (2021) is already requested." {
+		t.Errorf("nothing left to ask for: %q", got)
+	}
+
+	w.request(alice, arcane, nil, 1)
+	w.request(bob, arcane, nil, 2)
+	if got := refusal(w, boss, arcane, nil, 2, 3); got != "Season 2 of “Arcane” (2021) is already requested. Ask for the other seasons by number." {
+		t.Errorf("overlapping seasons: %q", got)
+	}
+	if got := refusal(w, boss, arcane, nil); !strings.HasPrefix(got, "Seasons 1 and 2 of “Arcane” (2021) are already requested.") {
+		t.Errorf("whole series over seasons: %q", got)
+	}
+	w.request(boss, arcane, []string{uhd})
+	if got := refusal(w, alice, arcane, []string{uhd}, 3); got != "The whole series “Arcane” (2021) is already requested in 4K." {
+		t.Errorf("a season of a requested series: %q", got)
+	}
+}
+
+// Two people can ask at the same moment. Neither sees the other's request, and
+// the host's unique keys decide.
+func TestTwoPeopleAtOnce(t *testing.T) {
+	w := newWorld(t)
+	w.host.before = func() error {
+		w.host.before = nil
+		call := w.host.call
+		w.request(bob, dune, nil)
+		w.host.call = call
+		return nil
+	}
+	w.host.call = &hostCall{token: "token", person: alice, kind: kindCreate, title: dune}
+	resp, err := w.plugin.Act(t.Context(), &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune, Viewer: w.viewer(alice), ActToken: "token"})
+	if err != nil || resp.GetRefused().GetMessage() != "“Dune” (2021) is already requested." {
+		t.Errorf("answer = %v, %v", resp, err)
+	}
+}
+
+func TestWhatIsThereIsNotRequested(t *testing.T) {
+	w := newWorld(t)
+	w.inLibrary(dune, movieFacts(1080))
+	w.inLibrary(arcane, seriesFacts(season(1, 1080)))
+	if got := w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune}).GetRefused().GetMessage(); got != "“Dune” (2021) is already in your library." {
+		t.Errorf("movie: %q", got)
+	}
+	if got := options(w.act(alice, create(dune)).GetForm(), fieldVersions); !slices.Equal(got, []string{"Standard (Already in your library)", "4K"}) {
+		t.Errorf("the form offers %v", got)
+	}
+	if got := w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: arcane, Seasons: []int32{1}}).GetRefused().GetMessage(); got != "Season 1 of “Arcane” (2021) is already in your library." {
+		t.Errorf("season: %q", got)
+	}
+	w.request(alice, arcane, nil, 1, 2)
+	// What someone cannot open is not theirs, and the answer does not tell.
+	w.host.hidden[bob] = true
+	w.request(bob, dune, nil)
+}
+
+func TestApproval(t *testing.T) {
+	w := newWorld(t)
+	w.host.grants[alice]["request.4k"] = needsAsking
+	resp := w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune, Values: values(fieldVersions, anys(standard, uhd))})
+	if got := resp.GetDone().GetMessage(); got != "Sent for approval." {
+		t.Errorf("message = %q", got)
+	}
+	id := resp.GetDone().GetRecordIds()[0]
+	w.deliver()
+	w.shows(id, waiting, "Waiting for approval")
+	w.offers(id, actApprove, actDecline, actCancel)
+	w.told("approvers submitted: “Dune” (2021) was requested in Standard and 4K and waits for approval.")
+	if got := w.changes(); got != 0 {
+		t.Fatalf("%d changes before the approval", got)
+	}
+	if resp := w.do(boss, kindApprove, id); resp.GetDone() == nil {
+		t.Fatalf("approve: %v", resp)
+	}
+	w.deliver()
+	w.shows(id, working, "Searching")
+	w.offers(id, actCancel)
+	w.told("requester approved: Your request for “Dune” (2021) was approved.")
+	// The button is still on someone's screen.
+	if resp := w.do(boss, kindApprove, id); resp.GetStale().GetRecordId() != id {
+		t.Errorf("approved twice: %v", resp)
+	}
+}
+
+func TestDecline(t *testing.T) {
+	w := newWorld(t)
+	w.host.grants[alice]["request"] = needsAsking
+	id := w.request(alice, dune, nil)
+	form := w.act(boss, &pluginv1.RequestActionRequest{Kind: kindDecline, RecordId: id, Interactive: true, Preview: true}).GetForm()
+	if len(form.GetFields()) != 1 || form.GetFields()[0].GetId() != fieldReason {
+		t.Fatalf("form = %v", form)
+	}
+	if resp := w.do(boss, kindDecline, id, fieldReason, "Too long.\u0007 Ask again\nin summer."); resp.GetDone() == nil {
+		t.Fatalf("decline: %v", resp)
+	}
+	w.shows(id, ended, "Declined")
+	w.offers(id)
+	if got := w.record(id).Reason; got != "Too long. Ask again in summer." {
+		t.Errorf("reason = %q", got)
+	}
+	w.deliver()
+	w.told("requester declined: Your request for “Dune” (2021) was declined. Too long. Ask again in summer.")
+	if w.record(id).DueAt != nil || w.changes() != 0 {
+		t.Error("a declined request is still worked on")
+	}
+	w.request(bob, dune, nil)
+}
+
+func TestCancel(t *testing.T) {
+	w := newWorld(t)
+	early := w.request(alice, dune, nil)
+	w.do(alice, kindCancel, early)
+	w.shows(early, ended, "Cancelled")
+	w.deliver()
+	if got := w.changes(); got != 0 {
+		t.Fatalf("%d changes for a cancelled request", got)
+	}
+	late := w.request(alice, dune, nil)
+	w.deliver()
+	w.do(alice, kindCancel, late)
+	if got := w.record(late).Detail; got != "Radarr keeps the title and may still download it." {
+		t.Errorf("detail = %q", got)
+	}
+	if w.radarr.Movie(438631) == nil {
+		t.Error("cancelling removed the title from Radarr")
+	}
+}
+
+func TestLimit(t *testing.T) {
+	w := newWorld(t)
+	w.host.limits[alice] = map[string]int{"request.4k": 0}
+	resp := w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune, Values: values(fieldVersions, anys(standard, uhd))})
+	if got := resp.GetRefused().GetMessage(); got != "You have no 4K requests left for now." {
+		t.Errorf("answer = %v", resp)
+	}
+	w.request(alice, dune, nil)
+}
+
+func TestDescribe(t *testing.T) {
+	w := newWorld(t)
+	describe := func() *pluginv1.DescribeRequestSystemResponse {
+		resp, err := w.plugin.Describe(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := requestsystem.ValidateDescription(resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	if got := describe(); !got.GetReady() || len(got.GetPermissions()) != 1 || !slices.Equal(got.GetPermissions()[0].GetMediaTypes(), []string{movie, series}) {
+		t.Errorf("description = %v", got)
+	}
+	w.configure(func(s settings) { delete(s, "radarr_4k"); delete(s, "sonarr") }) // a 4K Sonarr alone offers nothing
+	if got := describe(); !slices.Equal(got.GetMediaTypes(), []string{movie}) || len(got.GetPermissions()) != 0 {
+		t.Errorf("description = %v", got)
+	}
+	if got := w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: arcane}).GetRefused().GetCode(); got != "not_set_up" {
+		t.Errorf("a series was answered with %q", got)
+	}
+	w.configure(func(s settings) { delete(s, "radarr") })
+	if got := describe(); got.GetReady() || got.GetProblem() == "" {
+		t.Errorf("description without a service = %v", got)
+	}
+}

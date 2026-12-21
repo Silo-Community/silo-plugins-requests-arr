@@ -181,7 +181,7 @@ func (w *worker) retryStale(ctx context.Context, id string, do func(*pluginv1.Re
 func (w *worker) look(ctx context.Context, id string, due bool) (seenTo bool, err error) {
 	seenTo = true
 	err = w.retryStale(ctx, id, func(record *pluginv1.RequestRecord, data *recordData) error {
-		j := &job{worker: w, record: record, data: data, isDue: due}
+		j := &job{worker: w, record: record, data: data}
 		if err := j.run(ctx); err != nil {
 			return err
 		}

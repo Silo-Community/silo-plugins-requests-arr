@@ -97,6 +97,11 @@ func (s *service) complete() bool {
 	return s != nil && s.URL != "" && s.APIKey != "" && s.QualityProfileID > 0 && s.RootFolder != ""
 }
 
+// searches reports whether the service looks for what is added to it.
+func (s *service) searches(in slot) bool {
+	return s.SearchOnAdd && (in.kind == "sonarr" || s.MonitorMovies)
+}
+
 // address identifies the server an order went to. The scheme is left out, so
 // putting the same server behind HTTPS does not look like a move.
 func (s *service) address() string { return serverAddress(s.URL) }
