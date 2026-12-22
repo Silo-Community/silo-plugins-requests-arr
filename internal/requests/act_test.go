@@ -61,12 +61,20 @@ func TestTheFormAsksForVersionAndSeasons(t *testing.T) {
 func Test4KIsOnlyOfferedToThoseWhoMayHaveIt(t *testing.T) {
 	w := newWorld(t)
 	delete(w.host.grants[alice], requestsystem.Permission4K)
-	if got := options(w.act(alice, create(dune)).GetForm(), fieldVersions); !slices.Equal(got, []string{"Standard"}) {
-		t.Errorf("versions = %v", got)
+	form := w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: arcane, Preview: true}).GetForm()
+	if len(form.GetFields()) != 1 || form.GetFields()[0].GetId() != fieldSeasons {
+		t.Errorf("a series in one version asks for %v, want only the seasons", form)
 	}
-	resp := w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune, Values: values(fieldVersions, anys(uhd))})
+	resp := w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: arcane, Interactive: true, Values: values(fieldSeasons, anys("1"))})
+	if resp.GetDone() == nil {
+		t.Errorf("that form was answered with %v", resp)
+	}
+	resp = w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune, Values: values(fieldVersions, anys(uhd))})
 	if got := resp.GetRefused().GetMessage(); got != "You may not request 4K." {
 		t.Errorf("answer = %v", resp)
+	}
+	if resp := w.act(alice, create(dune)); resp.GetDone() == nil {
+		t.Errorf("a movie in one version was not requested at once: %v", resp)
 	}
 	w.configure(func(s settings) { delete(s, "radarr_4k") })
 	resp = w.act(bob, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune, Values: values(fieldVersions, anys(uhd))})

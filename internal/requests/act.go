@@ -63,8 +63,9 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 		return nil, err
 	}
 	// Nobody has to choose what there is no choice in.
-	if req.GetPreview() || req.GetInteractive() && len(offered) > 1 && !choice.versionsGiven {
-		form := createForm(req, offered, choice, held)
+	allowed := allowedVersions(req.GetViewer(), offered)
+	if req.GetPreview() || req.GetInteractive() && len(allowed) > 1 && !choice.versionsGiven {
+		form := createForm(req, allowed, choice, held)
 		if form == nil {
 			return refuseTaken(title, offered, choice.seasons, held), nil
 		}
@@ -480,17 +481,22 @@ func refuseTaken(title *pluginv1.RequestTitle, offered []string, seasons []int, 
 	return refuse(requestsystem.RefusedAvailable, alreadyAvailable(title, []string{standard}, seasons))
 }
 
-// createForm asks for the version and the seasons. It returns nil when every
-// version is there or requested already.
-func createForm(req *pluginv1.RequestActionRequest, offered []string, chosen choice, held holdings) *pluginv1.RequestForm {
+// allowedVersions leaves out 4K for a person who may not have it.
+func allowedVersions(viewer *pluginv1.RequestViewer, offered []string) []string {
+	return slices.DeleteFunc(slices.Clone(offered), func(version string) bool {
+		return version == uhd && !holds(viewer, requestsystem.Permission4K)
+	})
+}
+
+// createForm asks for the seasons, and for the version when the person has a
+// choice. It returns nil when every allowed version is there or requested
+// already.
+func createForm(req *pluginv1.RequestActionRequest, allowed []string, chosen choice, held holdings) *pluginv1.RequestForm {
 	title, listed := req.GetTitle(), listedSeasons(req)
 	form := &pluginv1.RequestForm{Title: clip("Request "+quoted(title), requestsystem.MaxLabelRunes), SubmitLabel: "Request"}
 	var free []string
 	var options []*pluginv1.RequestFieldOption
-	for _, version := range offered {
-		if version == uhd && !holds(req.GetViewer(), requestsystem.Permission4K) {
-			continue
-		}
+	for _, version := range allowed {
 		option := &pluginv1.RequestFieldOption{Value: version, Label: versionName(version), DisabledReason: held.version(version, listed)}
 		if version == uhd {
 			option.Permission = requestsystem.Permission4K
@@ -507,11 +513,11 @@ func createForm(req *pluginv1.RequestActionRequest, offered []string, chosen cho
 	if chosen.versionsGiven {
 		selected = slices.DeleteFunc(slices.Clone(chosen.versions), func(v string) bool { return !slices.Contains(free, v) })
 	}
-	if len(offered) > 1 {
+	if len(allowed) > 1 {
 		form.Fields = append(form.Fields, &pluginv1.RequestField{
 			Id: fieldVersions, Type: "multiselect", Label: "Version", Required: true, Options: options, DefaultValue: listValue(selected),
 			// Another version can have other seasons left to ask for.
-			Reloads: len(options) > 1 && slices.ContainsFunc(listed, func(s *pluginv1.RequestTitleSeason) bool {
+			Reloads: slices.ContainsFunc(listed, func(s *pluginv1.RequestTitleSeason) bool {
 				number := int(s.GetNumber())
 				return held.season([]string{standard}, number) != held.season([]string{uhd}, number)
 			}),
