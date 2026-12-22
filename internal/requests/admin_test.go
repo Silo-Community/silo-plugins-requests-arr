@@ -190,16 +190,16 @@ func TestSaveRefusesWhatWouldNotWork(t *testing.T) {
 		want  string
 	}{
 		"not an address":         {p.form("radarr", "radarr:7878", nil), "url", "Enter an address that starts with http:// or https://."},
-		"credentials":            {p.form("radarr", "http://me:pw@radarr", nil), "url", "Leave the user name and password out of the address."},
+		"credentials":            {p.form("radarr", "http://me:pw@radarr", nil), "url", "Remove the username and password from the address."},
 		"script":                 {p.form("radarr", "javascript:alert(1)", nil), "url", "Enter an address that starts with http:// or https://."},
 		"wrong application":      {p.form("radarr", w.sonarr.URL, nil), "url", "This is Sonarr, not Radarr."},
 		"wrong key":              {p.form("radarr", w.radarr.URL, map[string]any{"api_key": "x"}), "url", "Radarr does not accept the API key."},
 		"no profile":             {p.form("radarr", w.radarr.URL, map[string]any{"quality_profile_id": 0}), "quality_profile_id", "Choose a quality profile."},
 		"no folder":              {p.form("radarr", w.radarr.URL, map[string]any{"root_folder": "/elsewhere"}), "root_folder", "Choose a root folder."},
 		"Standard that gets 4K":  {p.form("radarr", w.radarr.URL, map[string]any{"quality_profile_id": arrtest.ProfileAny}), "quality_profile_id", "This profile allows 4K. Choose one without 2160p, or people without 4K access could get 4K."},
-		"4K that cannot":         {p.form("radarr_4k", w.radarr4.URL, nil), "quality_profile_id", "This profile does not allow 4K."},
+		"4K that cannot":         {p.form("radarr_4k", w.radarr4.URL, nil), "quality_profile_id", "This profile does not allow 4K. Choose one that allows 2160p."},
 		"anime profile":          {p.form("radarr", w.radarr.URL, map[string]any{"anime_enabled": true, "anime_quality_profile_id": arrtest.ProfileUHD}), "anime_quality_profile_id", "This profile allows 4K. Choose one without 2160p, or people without 4K access could get 4K."},
-		"one server for both":    {p.form("radarr_4k", w.radarr.URL, map[string]any{"quality_profile_id": arrtest.ProfileUHD}), "url", "This is the Radarr server. 4K needs a server of its own."},
+		"one server for both":    {p.form("radarr_4k", w.radarr.URL, map[string]any{"quality_profile_id": arrtest.ProfileUHD}), "url", "Already used for Radarr. Standard and 4K need separate servers."},
 		"unknown monitor choice": {p.form("sonarr", w.sonarr.URL, map[string]any{"monitor": "none"}), "monitor", "Choose one from the list."},
 	} {
 		if code, result := p.post("save", test.form); code != http.StatusUnprocessableEntity || fieldError(result, test.field) != test.want {

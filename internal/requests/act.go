@@ -48,10 +48,10 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 	current := s.current()
 	offered := current.versions(mediaType)
 	if len(offered) == 0 {
-		return refuse("not_set_up", plainKind(mediaType)+" cannot be requested yet. An administrator has to set up "+arr.KindLabel(slotFor(mediaType, standard).kind)+"."), nil
+		return refuse("not_set_up", plainKind(mediaType)+" cannot be requested yet. Ask an administrator to set this up."), nil
 	}
 	if !identified(title) {
-		return refuse("unknown_title", "Silo does not know this title well enough to request it."), nil
+		return refuse("unknown_title", "Silo does not have enough information to request this title."), nil
 	}
 
 	choice, invalid := readChoice(req, offered)
@@ -86,10 +86,8 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 	}
 
 	data := newData(req.GetOrigin(), versions, choice.seasons)
-	for _, season := range req.GetTitleSeasons() {
-		if number := int(season.GetNumber()); slices.Contains(choice.seasons, number) {
-			data.learn(arr.SeasonDetail{Number: number, FirstAirDate: season.GetAirDate(), EpisodeCount: int(season.GetEpisodeCount())})
-		}
+	if len(choice.seasons) > 0 {
+		data.learnAll(choice.seasons, req.GetTitleSeasons())
 	}
 	record := &pluginv1.RequestRecord{Title: title, DueAt: timestamppb.New(s.now())}
 	for _, season := range choice.seasons {
@@ -151,7 +149,7 @@ func (s *Server) change(ctx context.Context, host Host, req *pluginv1.RequestAct
 		data.again()
 		message = "Trying again."
 	default:
-		return refuse("unsupported", "This plugin does not know that action."), nil
+		return refuse("unsupported", "That action is not supported."), nil
 	}
 	if req.GetPreview() {
 		return &pluginv1.RequestActionResponse{Result: &pluginv1.RequestActionResponse_Form{Form: &pluginv1.RequestForm{Title: quoted(record.GetTitle())}}}, nil
@@ -176,7 +174,7 @@ func (s *Server) change(ctx context.Context, host Host, req *pluginv1.RequestAct
 		return finished(written[0], message), nil
 	case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_PERMISSION:
 		if problem.GetPermission() != requestsystem.PermissionApprove {
-			return refuse("requester_not_allowed", "The person who asked may not request this any more."), nil
+			return refuse("requester_not_allowed", "The requester no longer has permission to request this."), nil
 		}
 	}
 	return refuseProblem(problem, record.GetTitle()), nil
@@ -246,7 +244,7 @@ func readChoice(req *pluginv1.RequestActionRequest, offered []string) (choice, m
 }
 
 func tooManySeasons(limit int) string {
-	return fmt.Sprintf("Ask for at most %d seasons at a time, or for the whole series.", limit)
+	return fmt.Sprintf("Request at most %d seasons at a time, or request the whole series.", limit)
 }
 
 // stringsOf reads a list, or a single value, of a form.
@@ -271,6 +269,8 @@ var (
 	dash        = regexp.MustCompile(`\s*[-–]\s*`)
 )
 
+const seasonsHint = "Enter season numbers, such as 1, 3-5."
+
 // parseSeasons reads "1, 3-5", or says what is wrong with it. Nothing means
 // the whole series.
 func parseSeasons(texts []string) (seasons []int, problem string) {
@@ -279,14 +279,17 @@ func parseSeasons(texts []string) (seasons []int, problem string) {
 		for _, word := range strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == ';' || r == ' ' }) {
 			match := seasonRange.FindStringSubmatch(word)
 			if match == nil {
-				return nil, "Enter season numbers, such as 1, 3-5."
+				return nil, seasonsHint
 			}
 			first, _ := strconv.Atoi(match[1])
 			last := first
 			if match[2] != "" {
 				last, _ = strconv.Atoi(match[2])
 			}
-			if last < first || last-first > maxSeasons {
+			if last < first {
+				return nil, seasonsHint
+			}
+			if last-first > maxSeasons {
 				return nil, tooManySeasons(maxSeasons)
 			}
 			for n := first; n <= last; n++ {
@@ -418,7 +421,7 @@ func (h holdings) version(version string, listed []*pluginv1.RequestTitleSeason)
 	return reason
 }
 
-const askForOthers = " Ask for the other seasons."
+const askForOthers = " Request the other seasons instead."
 
 // conflict says what of a choice is requested already, or returns "".
 func conflict(title *pluginv1.RequestTitle, versions []string, seasons []int, taken map[partKey]bool) string {
@@ -528,7 +531,7 @@ func createForm(req *pluginv1.RequestActionRequest, allowed []string, chosen cho
 	}
 	field, none := seasonText(chosen.seasons), "Leave empty for the whole series. "
 	if len(listed) > 0 {
-		field, none = seasonPicker(listed, selected, chosen.seasons, held), "Choose none for the whole series without the specials."
+		field, none = seasonPicker(listed, selected, chosen.seasons, held), "Leave unselected to request the whole series (without specials)."
 	}
 	// An app that names seasons itself sends them along with the form, and
 	// leaves out an empty field. The answer would be those seasons and not the
@@ -544,7 +547,7 @@ func createForm(req *pluginv1.RequestActionRequest, allowed []string, chosen cho
 func seasonText(chosen []int) *pluginv1.RequestField {
 	field := &pluginv1.RequestField{
 		Id: fieldSeasons, Type: "text", Label: "Seasons",
-		Help: "Enter numbers such as 1, 3-5. The specials are season 0.",
+		Help: seasonsHint + " Use 0 for specials.",
 	}
 	if len(chosen) > 0 {
 		field.DefaultValue = structpb.NewStringValue(strings.Join(numbers(chosen), ", "))
@@ -589,7 +592,7 @@ func numbers(seasons []int) []string {
 func declineForm(title *pluginv1.RequestTitle) *pluginv1.RequestForm {
 	return &pluginv1.RequestForm{
 		Title: clip("Decline "+quoted(title), requestsystem.MaxLabelRunes), SubmitLabel: "Decline",
-		Fields: []*pluginv1.RequestField{{Id: fieldReason, Type: "text", Label: "Reason", Help: "The person who asked can read it."}},
+		Fields: []*pluginv1.RequestField{{Id: fieldReason, Type: "text", Label: "Reason", Help: "Shown to the requester."}},
 	}
 }
 
@@ -674,9 +677,9 @@ func refuseProblem(problem *pluginv1.RequestCommitProblem, title *pluginv1.Reque
 		return refuse("limit", "You have no requests left for now.")
 	case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_PERMISSION:
 		if in4K {
-			return refuse("not_allowed", "You may not request 4K.")
+			return refuse("not_allowed", "You do not have permission to request 4K.")
 		}
-		return refuse("not_allowed", "You may not do this.")
+		return refuse("not_allowed", "You do not have permission to do this.")
 	}
-	return refuse("approval", "This request still waits for approval.")
+	return refuse("approval", "This request is still waiting for approval.")
 }

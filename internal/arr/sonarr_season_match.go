@@ -77,7 +77,7 @@ func matchSeasons(episodes []episodeResource, req Request) seasonSelection {
 	var out seasonSelection
 	matched := make(map[int]map[int]bool)
 	for _, number := range req.Seasons {
-		match, _, ok := matchByAirDate(aired, req, number)
+		match, ok := matchByAirDate(aired, req, number)
 		if !ok {
 			out.whole = append(out.whole, number)
 			continue
@@ -121,24 +121,22 @@ func inAirDateOrder(episodes []episodeResource) []episodeResource {
 
 // matchByAirDate returns the episodes of one requested season, out of all
 // regular episodes in air date order. ok is false for a season that can only
-// be matched by its number. short reports that fewer episodes are listed than
-// the season has.
-func matchByAirDate(aired []episodeResource, req Request, number int) (match []episodeResource, short, ok bool) {
+// be matched by its number.
+func matchByAirDate(aired []episodeResource, req Request, number int) (match []episodeResource, ok bool) {
 	i := slices.IndexFunc(req.SeasonDetails, func(d SeasonDetail) bool { return d.Number == number })
 	if i < 0 {
-		return nil, false, false
+		return nil, false
 	}
 	first, ok := firstAired(req.SeasonDetails[i])
 	if !ok {
-		return nil, false, false
+		return nil, false
 	}
 	start := premiereIndex(aired, first)
 	if start < 0 {
-		return nil, false, false
+		return nil, false
 	}
-	want := req.SeasonDetails[i].EpisodeCount
-	count := min(want, len(aired)-start)
-	return aired[start : start+count], count < want, true
+	count := min(req.SeasonDetails[i].EpisodeCount, len(aired)-start)
+	return aired[start : start+count], true
 }
 
 // Prefer an exact date. A time zone can move the premiere by one day,

@@ -1,6 +1,7 @@
 package requests
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,8 +35,9 @@ type recordData struct {
 	Origin  string   `json:"origin,omitempty"`
 	Orders  []*order `json:"orders"`
 	End     *ending  `json:"end,omitempty"`
-	// Seasons describe the requested seasons as Silo numbers them, for a Sonarr
-	// that numbers them differently.
+	// Seasons describe the seasons as Silo numbers them, for a Sonarr that
+	// numbers them differently. Those nobody asked for are here too: they show
+	// which of Sonarr's seasons are not the requested ones.
 	Seasons []arr.SeasonDetail `json:"seasons,omitempty"`
 	// Attempt counts how often a person tried again. It keeps a notification
 	// about the new attempt apart from one about the last.
@@ -67,11 +69,15 @@ type part struct {
 	State  partState `json:"state,omitempty"`
 	// AnyFile: a 4K file counts for this Standard part.
 	AnyFile bool `json:"any_file,omitempty"`
+	// Only4K: this Standard part is gone, and a 4K file is there instead.
+	Only4K bool `json:"only_4k,omitempty"`
 	// OnDiskAt is when the service first had the files, LostAt when they were
 	// first found missing after that, and WantedAt when a search began.
+	// AddingAt is when the service was first seen adding the title.
 	OnDiskAt time.Time `json:"on_disk_at,omitzero"`
 	LostAt   time.Time `json:"lost_at,omitzero"`
 	WantedAt time.Time `json:"wanted_at,omitzero"`
+	AddingAt time.Time `json:"adding_at,omitzero"`
 	View     view      `json:"view"`
 }
 
@@ -110,12 +116,12 @@ const (
 	endAvailable endKind = "available" // the title was there before anyone approved it
 )
 
-func (e *ending) label(kind string) string {
+func (e *ending) label() string {
 	switch e.Kind {
 	case endDeclined:
-		return "Declined"
+		return "" // the clients' own word
 	case endGone:
-		return "Removed from " + kind
+		return "Removed before arrival"
 	case endAccess:
 		return "Stopped"
 	case endAvailable:
@@ -154,17 +160,51 @@ func (o *order) open() bool {
 	return slices.ContainsFunc(o.Parts, func(p *part) bool { return p.State == open })
 }
 
-// learn keeps what Silo knows of a requested season. The library can list only
-// the first episodes of a season for a while, so the longer list stays.
+// maxKnownSeasons bounds what a record keeps of a series.
+const maxKnownSeasons = 200
+
+// learn keeps what Silo knows of a season. The library can list only the first
+// episodes of a season for a while, so the longer list stays.
 func (d *recordData) learn(season arr.SeasonDetail) {
 	i := slices.IndexFunc(d.Seasons, func(s arr.SeasonDetail) bool { return s.Number == season.Number })
-	switch {
-	case season.FirstAirDate == "":
-	case i < 0:
-		d.Seasons = append(d.Seasons, season)
-	case season.EpisodeCount >= d.Seasons[i].EpisodeCount:
-		d.Seasons[i] = season
+	if i < 0 {
+		if season.Number > 0 && len(d.Seasons) < maxKnownSeasons {
+			d.Seasons = append(d.Seasons, season)
+		}
+		return
 	}
+	known := &d.Seasons[i]
+	if season.FirstAirDate != "" && (known.FirstAirDate == "" || season.EpisodeCount >= known.EpisodeCount) {
+		known.FirstAirDate = season.FirstAirDate
+	}
+	known.EpisodeCount = max(known.EpisodeCount, season.EpisodeCount)
+	known.LastAirDate = max(known.LastAirDate, season.LastAirDate)
+}
+
+// learnAll keeps what came with a request, the requested seasons first.
+func (d *recordData) learnAll(requested []int, seasons []*pluginv1.RequestTitleSeason) {
+	for _, first := range []bool{true, false} {
+		for _, season := range seasons {
+			if number := int(season.GetNumber()); slices.Contains(requested, number) == first {
+				d.learn(arr.SeasonDetail{Number: number, FirstAirDate: season.GetAirDate(), EpisodeCount: int(season.GetEpisodeCount())})
+			}
+		}
+	}
+}
+
+// episodes returns how many episodes Silo knows of a season.
+func (d *recordData) episodes(season int) int {
+	i := slices.IndexFunc(d.Seasons, func(s arr.SeasonDetail) bool { return s.Number == season })
+	if i < 0 {
+		return 0
+	}
+	return d.Seasons[i].EpisodeCount
+}
+
+// unplaced reports a season that was ordered and of which something still has
+// to be monitored.
+func (o *order) unplaced(season int) bool {
+	return season != arr.WholeTitle && o.sent() && o.Note.Unplaced(season)
 }
 
 // sent reports whether the service may know about the order.
@@ -222,7 +262,6 @@ func (d *recordData) render(record *pluginv1.RequestRecord, pending bool) error 
 		return errors.New("the request's data is too large")
 	}
 	record.Data = raw
-	kind := arr.KindLabel(slotFor(record.GetTitle().GetMediaType(), standard).kind)
 	record.Permissions = nil
 	record.UniqueKeys = nil
 	record.Parts = nil
@@ -235,9 +274,9 @@ func (d *recordData) render(record *pluginv1.RequestRecord, pending bool) error 
 			switch {
 			case p.State != open:
 			case d.End != nil: // what did not arrive ends with the request
-				shown = view{Phase: ended, Label: d.End.label(kind)}
+				shown = view{Phase: ended, Label: d.End.label()}
 			case pending:
-				shown = view{Phase: waiting, Label: "Waiting for approval"}
+				shown = view{Phase: waiting}
 			}
 			record.Parts = append(record.Parts, &pluginv1.RequestPart{
 				Label: d.partLabel(o.Version, p.Season), Phase: shown.Phase, Detail: shown.partDetail(), Done: shown.Done, Total: shown.Total,
@@ -247,20 +286,20 @@ func (d *recordData) render(record *pluginv1.RequestRecord, pending bool) error 
 			}
 		}
 	}
-	record.Phase, record.Label, record.Detail, record.Reason = d.summary(kind)
+	record.Phase, record.Label, record.Detail, record.Reason = d.summary()
 	switch {
 	case d.End != nil:
-		record.Phase, record.Label, record.Detail, record.Reason = ended, d.End.label(kind), "", d.End.Reason
+		record.Phase, record.Label, record.Detail, record.Reason = ended, d.End.label(), "", d.End.Reason
 		if d.End.Kind == endCancelled && d.sent() {
-			record.Detail = kind + " keeps the title and may still download it."
+			record.Detail = "It was already sent and may still download."
 		}
 	case pending && d.open():
-		record.Phase, record.Label, record.Detail, record.Reason = waiting, "Waiting for approval", "", ""
+		record.Phase, record.Label, record.Detail, record.Reason = waiting, "", "", ""
 	}
 	if !requestsystem.OpenPhase(record.Phase) {
 		record.UniqueKeys = nil
 	}
-	record.Actions = d.actions(kind, record.Phase, pending)
+	record.Actions = d.actions(record.Phase, pending)
 	return nil
 }
 
@@ -281,21 +320,19 @@ func (d *recordData) partLabel(version string, season int) string {
 }
 
 // partDetail is a part's one line of text. A part has no label of its own for
-// its state, so the label leads.
+// its state, so the label leads. A client has a word for the phase of a part
+// without any.
 func (v view) partDetail() string {
-	text := v.Detail
-	if v.Reason != "" {
-		text = v.Reason
-	}
-	if text == "" {
-		return v.Label
+	text := cmp.Or(v.Reason, v.Detail)
+	if v.Label == "" || text == "" {
+		return v.Label + text
 	}
 	return v.Label + ". " + text
 }
 
 // summary draws the record's own line from its parts: the one that needs a
 // person first, then the one that is furthest along.
-func (d *recordData) summary(kind string) (phase pluginv1.RequestPhase, label, detail, reason string) {
+func (d *recordData) summary() (phase pluginv1.RequestPhase, label, detail, reason string) {
 	rank := func(v view) int {
 		switch {
 		case v.Phase == attention:
@@ -310,17 +347,19 @@ func (d *recordData) summary(kind string) (phase pluginv1.RequestPhase, label, d
 	var lead *part
 	var leadLabel string
 	counts := map[partState]int{}
-	var lost, gone []string
+	var lost, only4K, gone []string
 	total := 0
 	for _, o := range d.Orders {
 		for _, p := range o.Parts {
 			total++
 			counts[p.State]++
 			name := d.partLabel(o.Version, p.Season)
-			switch p.State {
-			case partLost:
+			switch {
+			case p.State == partLost && p.Only4K:
+				only4K = append(only4K, name)
+			case p.State == partLost:
 				lost = append(lost, name)
-			case partGone:
+			case p.State == partGone:
 				gone = append(gone, name)
 			}
 			if p.State == open && (lead == nil || rank(p.View) > rank(lead.View)) {
@@ -330,10 +369,13 @@ func (d *recordData) summary(kind string) (phase pluginv1.RequestPhase, label, d
 	}
 	var missing []string
 	if len(lost) > 0 {
-		missing = append(missing, joinWords(lost)+" "+plural(len(lost), "was", "were")+" deleted.")
+		missing = append(missing, joinWords(lost)+" "+wasOrWere(lost)+" deleted.")
+	}
+	if len(only4K) > 0 {
+		missing = append(missing, joinWords(only4K)+": only the 4K version is left.")
 	}
 	if len(gone) > 0 {
-		missing = append(missing, joinWords(gone)+" "+plural(len(gone), "was", "were")+" removed from "+kind+".")
+		missing = append(missing, joinWords(gone)+" "+wasOrWere(gone)+" removed before arrival.")
 	}
 	switch {
 	case lead != nil:
@@ -346,20 +388,20 @@ func (d *recordData) summary(kind string) (phase pluginv1.RequestPhase, label, d
 				reason = leadLabel + ": " + reason
 			}
 			if counts[partDone] > 0 {
-				detail = strings.TrimSpace(fmt.Sprintf("%d of %d are available. ", counts[partDone], total) + detail)
+				detail = strings.TrimSpace(fmt.Sprintf("%d of %d available. ", counts[partDone], total) + detail)
 			}
 		}
 		return lead.View.Phase, lead.View.Label, detail, reason
 	case counts[partDone] > 0:
-		return done, "Available", strings.Join(missing, " "), ""
+		return done, "", strings.Join(missing, " "), ""
+	case len(only4K) > 0 && len(lost) == 0:
+		return removed, only4KView.Label, only4KView.Detail + " You can request Standard again.", ""
+	case len(only4K) > 0:
+		return removed, "", strings.Join(missing, " ") + " You can request them again.", ""
 	case counts[partLost] > 0:
-		return removed, "Removed", "It was deleted. You can request it again.", ""
+		return removed, "", "It was deleted. You can request it again.", ""
 	}
-	return ended, "Removed from " + kind, "", removedReason(kind)
-}
-
-func removedReason(kind string) string {
-	return "Someone removed it from " + kind + " before it arrived."
+	return ended, "Removed before arrival", "", "This title was removed before it arrived. An administrator can try again."
 }
 
 const (
@@ -371,18 +413,18 @@ const (
 
 // actions are what a person can do with the record in this state. Silo drops
 // those that are not theirs to take.
-func (d *recordData) actions(kind string, phase pluginv1.RequestPhase, pending bool) []*pluginv1.RequestAction {
+func (d *recordData) actions(phase pluginv1.RequestPhase, pending bool) []*pluginv1.RequestAction {
 	// Sending an order again is up to whoever may approve one.
 	retry := &pluginv1.RequestAction{
-		Id: actRetry, Kind: pluginv1.RequestActionKind_REQUEST_ACTION_KIND_RETRY, Label: "Try again", Style: "primary",
+		Id: actRetry, Kind: pluginv1.RequestActionKind_REQUEST_ACTION_KIND_RETRY, Style: "primary",
 		Permission: requestsystem.PermissionApprove,
 	}
 	cancel := &pluginv1.RequestAction{
-		Id: actCancel, Kind: pluginv1.RequestActionKind_REQUEST_ACTION_KIND_CANCEL, Label: "Cancel request", Style: "danger",
+		Id: actCancel, Kind: pluginv1.RequestActionKind_REQUEST_ACTION_KIND_CANCEL, Style: "danger",
 		ConfirmText: "Cancel this request?",
 	}
 	if d.sent() {
-		cancel.ConfirmText = "Cancel this request? " + kind + " keeps the title and may still download it."
+		cancel.ConfirmText = "Cancel this request? It was already sent and may still download."
 	}
 	switch {
 	case d.End != nil:
@@ -392,8 +434,8 @@ func (d *recordData) actions(kind string, phase pluginv1.RequestPhase, pending b
 		return nil
 	case pending:
 		return []*pluginv1.RequestAction{
-			{Id: actApprove, Kind: pluginv1.RequestActionKind_REQUEST_ACTION_KIND_APPROVE, Label: "Approve", Style: "primary"},
-			{Id: actDecline, Kind: pluginv1.RequestActionKind_REQUEST_ACTION_KIND_DECLINE, Label: "Decline", Style: "danger", NeedsInput: true},
+			{Id: actApprove, Kind: pluginv1.RequestActionKind_REQUEST_ACTION_KIND_APPROVE, Style: "primary"},
+			{Id: actDecline, Kind: pluginv1.RequestActionKind_REQUEST_ACTION_KIND_DECLINE, Style: "danger", NeedsInput: true},
 			cancel,
 		}
 	case phase == attention:

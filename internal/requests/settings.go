@@ -127,7 +127,7 @@ func checkAddress(raw string) string {
 	case err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Host == "":
 		return "Enter an address that starts with http:// or https://."
 	case u.User != nil:
-		return "Leave the user name and password out of the address."
+		return "Remove the username and password from the address."
 	case u.RawQuery != "" || u.Fragment != "":
 		return "Enter only the address, without ? or #."
 	}

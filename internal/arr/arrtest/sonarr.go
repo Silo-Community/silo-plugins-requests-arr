@@ -14,7 +14,7 @@ type Episode struct {
 	ID        int
 	Season    int
 	Number    int
-	Aired     time.Time
+	Aired     time.Time // zero while TheTVDB has no date
 	Monitored bool
 	HasFile   bool
 }
@@ -28,6 +28,7 @@ type Series struct {
 	Folder          string
 	Type            string
 	Anime           bool
+	Ended           bool
 	Monitored       bool
 	MonitorNewItems string
 	Seasons         map[int]bool // season flags
@@ -94,10 +95,13 @@ func NewSonarr(t testing.TB, now func() time.Time, known ...Series) *Sonarr {
 			if found := s.byID(r.URL.Query().Get("seriesId")); found != nil {
 				for _, e := range found.Episodes {
 					if e.Season == queryInt(r, "seasonNumber") {
-						out = append(out, map[string]any{
+						episode := map[string]any{
 							"id": e.ID, "seasonNumber": e.Season, "episodeNumber": e.Number, "monitored": e.Monitored, "hasFile": e.HasFile,
-							"airDate": e.Aired.Format(time.DateOnly), "airDateUtc": e.Aired.UTC(),
-						})
+						}
+						if !e.Aired.IsZero() {
+							episode["airDate"], episode["airDateUtc"] = e.Aired.Format(time.DateOnly), e.Aired.UTC()
+						}
+						out = append(out, episode)
 					}
 				}
 			}
@@ -159,7 +163,7 @@ func (s *Sonarr) resource(series *Series) map[string]any {
 			if e.HasFile {
 				files++
 			}
-			if e.HasFile || e.Monitored && !e.Aired.After(s.now()) {
+			if e.HasFile || e.Monitored && !e.Aired.IsZero() && !e.Aired.After(s.now()) {
 				count++
 			}
 			if e.Monitored && e.Aired.After(s.now()) && (next == nil || e.Aired.Before(*next)) {
@@ -178,6 +182,9 @@ func (s *Sonarr) resource(series *Series) map[string]any {
 		"id": series.ID, "tvdbId": series.TVDBID, "tmdbId": series.TMDBID, "title": series.Title, "titleSlug": "slug", "status": "continuing",
 		"qualityProfileId": series.Profile, "monitored": series.Monitored, "monitorNewItems": series.MonitorNewItems, "seasons": seasons,
 		"genres": genres, "seriesType": series.Type, "path": Folder + "/" + series.Title,
+	}
+	if series.Ended {
+		out["status"] = "ended"
 	}
 	if series.addOptions != nil {
 		out["addOptions"] = series.addOptions
@@ -317,6 +324,26 @@ func (s *Sonarr) Change(tvdbID int, change func(*Series)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	change(s.series[tvdbID])
+}
+
+// List adds episodes that TheTVDB lists by now, or their dates. Sonarr monitors
+// a new episode if its season is monitored, and a new season if the series
+// says so.
+func (s *Sonarr) List(tvdbID int, episodes ...*Episode) {
+	s.Change(tvdbID, func(series *Series) {
+		for _, e := range episodes {
+			if i := slices.IndexFunc(series.Episodes, func(old *Episode) bool { return old.ID == e.ID }); i >= 0 {
+				series.Episodes[i].Aired = e.Aired
+				continue
+			}
+			if _, ok := series.Seasons[e.Season]; !ok {
+				series.Seasons[e.Season] = e.Season > 0 && series.MonitorNewItems == "all"
+			}
+			added := *e
+			added.Monitored = series.Seasons[e.Season]
+			series.Episodes = append(series.Episodes, &added)
+		}
+	})
 }
 
 // Delete removes a series.

@@ -151,12 +151,12 @@ func (c *OrderClient) addMovie(ctx context.Context, o Order) (*Write, error) {
 	if err != nil {
 		// Radarr answers 404 or 500 with a message, depending on its version.
 		if status, ok := errors.AsType[*httpclient.StatusError](err); ok && strings.Contains(status.Message, "was not found") {
-			return nil, &BlockedError{Reason: "Radarr does not know this movie."}
+			return nil, &BlockedError{Reason: "This movie could not be found. An administrator needs to check it.", Detail: "Radarr does not know this movie."}
 		}
 		return nil, err
 	}
 	if movie.TMDBID != 0 && movie.TMDBID != o.TMDBID {
-		return nil, &BlockedError{Reason: "Radarr found a different movie.", Detail: fmt.Sprintf("Radarr answered with another movie for TMDB number %d.", o.TMDBID)}
+		return nil, &BlockedError{Reason: "This movie could not be found. An administrator needs to check it.", Detail: fmt.Sprintf("Radarr returned a different movie for TMDB ID %d.", o.TMDBID)}
 	}
 	movie.TMDBID = o.TMDBID
 	in := c.instanceFor(movie.anime())

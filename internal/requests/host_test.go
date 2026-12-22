@@ -1,6 +1,7 @@
 package requests
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -592,18 +593,34 @@ func (w *world) record(id string) *hostRecord {
 	return w.host.records[id]
 }
 
+// clientWord is what an app calls a phase that the plugin has no word for.
+func clientWord(phase pluginv1.RequestPhase, approval pluginv1.RequestApproval) string {
+	switch {
+	case phase == waiting && approval == pluginv1.RequestApproval_REQUEST_APPROVAL_PENDING:
+		return "Waiting for approval"
+	case phase == ended && approval == pluginv1.RequestApproval_REQUEST_APPROVAL_DECLINED:
+		return "Declined"
+	}
+	return map[pluginv1.RequestPhase]string{
+		waiting: "Waiting", working: "In progress", done: "Available", attention: "Needs attention", ended: "Ended", removed: "Removed",
+	}[phase]
+}
+
+// shows checks what an app shows of a request.
 func (w *world) shows(id string, phase pluginv1.RequestPhase, label string) {
 	w.t.Helper()
-	if r := w.record(id); r.Phase != phase || r.Label != label {
-		w.t.Errorf("the request shows %v %q (detail %q, reason %q), want %v %q", r.Phase, r.Label, r.Detail, r.Reason, phase, label)
+	r := w.record(id)
+	if got := cmp.Or(r.Label, clientWord(r.Phase, r.Approval)); r.Phase != phase || got != label {
+		w.t.Errorf("the request shows %v %q (detail %q, reason %q), want %v %q", r.Phase, got, r.Detail, r.Reason, phase, label)
 	}
 }
 
-// parts returns the parts as "label: detail".
+// parts returns what an app shows of the parts, as "label: detail".
 func (w *world) parts(id string) []string {
 	var out []string
-	for _, p := range w.record(id).Parts {
-		out = append(out, p.Label+": "+p.Detail)
+	r := w.record(id)
+	for _, p := range r.Parts {
+		out = append(out, p.Label+": "+cmp.Or(p.Detail, clientWord(p.Phase, r.Approval)))
 	}
 	return out
 }

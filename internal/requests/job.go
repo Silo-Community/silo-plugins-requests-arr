@@ -38,6 +38,12 @@ const (
 	lostGrace = 10 * time.Minute
 	// goneGrace is how long Silo gets to find files whose entry was deleted.
 	goneGrace = 2 * time.Hour
+	// addPatience is how long a service may take to add a title before someone
+	// should look at it.
+	addPatience = time.Hour
+	// outagePatience is how often a service may be unavailable for a new order
+	// before someone should look at it. That is after about half an hour.
+	outagePatience = 6
 	// scanPatience is how long Silo may take to find a downloaded file before
 	// someone should look at it.
 	scanPatience = 24 * time.Hour
@@ -150,12 +156,15 @@ func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) er
 		// Silo sends another event once it is sure that a copy is gone. Until
 		// then a better one may be about to take its place.
 		if have == 0 && !j.library.facts.GetSettling() {
-			p.State, p.View = partLost, lostView("It was deleted from the library.")
+			return j.lose(ctx, p, key, any)
 		}
 		return nil // more episodes airing later do not undo a delivery
 	case partLost:
-		if arrived {
-			p.State, p.AnyFile, p.View = partDone, any, availableView
+		switch {
+		case arrived:
+			p.State, p.AnyFile, p.Only4K, p.View = partDone, any, false, availableView
+		case p.Only4K && !j.library.facts.GetSettling():
+			return j.lose(ctx, p, key, any) // the 4K file can be gone by now
 		}
 		return nil
 	case partGone:
@@ -164,12 +173,15 @@ func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) er
 	if !arrived {
 		return nil
 	}
+	if o.unplaced(p.Season) && !j.library.whole(key, any, j.data.episodes(p.Season)) {
+		return nil // nobody would fetch the rest
+	}
 	if seen, err := j.canSee(ctx, key, any); err != nil {
 		return err
 	} else if !seen {
 		// Saying "available" would tell them of a library they cannot open.
-		p.View = view{Phase: attention, Label: "Needs attention", Reason: "An administrator has to look at this request."}
-		j.trouble = append(j.trouble, "is in a library that the person who asked cannot open")
+		p.View = view{Phase: attention, Reason: "An administrator needs to check this request."}
+		j.trouble = append(j.trouble, "is in a library the requester cannot access")
 		j.later(whileUnreleased)
 		return nil
 	}
@@ -177,9 +189,34 @@ func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) er
 	return nil
 }
 
-var availableView = view{Phase: done, Label: "Available"}
+var availableView = view{Phase: done}
 
-func lostView(detail string) view { return view{Phase: removed, Label: "Removed", Detail: detail} }
+func lostView(detail string) view { return view{Phase: removed, Detail: detail} }
+
+// only4KView is a Standard part in whose place there is a 4K file.
+var only4KView = view{Phase: removed, Label: "Only in 4K", Detail: "A 4K version is available instead."}
+
+// lose marks a delivered part as gone. A Standard file can have been replaced
+// by a 4K one, which is no deletion. A person who cannot see the 4K file did
+// lose theirs, and is not told of the other.
+func (j *job) lose(ctx context.Context, p *part, key partKey, any bool) error {
+	p.State, p.Only4K, p.View = partLost, false, lostView("It was deleted from the library.")
+	if key.version != standard || any {
+		return nil
+	}
+	key.version = uhd
+	if have, _ := j.library.count(key, false); have == 0 {
+		return nil
+	}
+	seen, err := j.canSee(ctx, key, false)
+	if err != nil {
+		return err
+	}
+	if seen {
+		p.Only4K, p.View = true, only4KView
+	}
+	return nil
+}
 
 // canSee reports whether the person who asked can see any of the part.
 func (j *job) canSee(ctx context.Context, key partKey, any bool) (bool, error) {
@@ -204,7 +241,9 @@ func (j *job) hidden(o *order, p *part) bool {
 	if j.visible == nil || p.State != open {
 		return false
 	}
-	return j.library.complete(partKey{j.mediaType(), o.Version, p.Season}, o.Version == standard && !j.settings.offers4K(j.mediaType()))
+	key, any := partKey{j.mediaType(), o.Version, p.Season}, o.Version == standard && !j.settings.offers4K(j.mediaType())
+	seen, _ := j.visible.count(key, any)
+	return seen == 0 && j.library.complete(key, any)
 }
 
 // follow takes an order as far as it can go now: it asks the service, makes
@@ -232,7 +271,7 @@ func (j *job) follow(ctx context.Context, o *order) error {
 	kind := arr.KindLabel(in.kind)
 	found := j.settings.service(j.mediaType(), o.Version)
 	if found == nil {
-		j.block(wanted, "No "+in.name+" server is set up.", "")
+		j.block(wanted, "This request is waiting on server setup. Ask an administrator for help.", "No "+in.name+" server is set up.")
 		return nil
 	}
 	// The IDs in the note belong to the server the order went to. Another one
@@ -244,7 +283,7 @@ func (j *job) follow(ctx context.Context, o *order) error {
 	}
 	client, err := j.client(in, found)
 	if err != nil {
-		j.outage(o, wanted, kind, err)
+		j.outage(o, wanted, err)
 		return nil
 	}
 	request := j.request(o, wanted)
@@ -262,17 +301,17 @@ func (j *job) follow(ctx context.Context, o *order) error {
 				return ctx.Err()
 			}
 			j.markDown(in, err)
-			j.outage(o, wanted, kind, err)
+			j.outage(o, wanted, err)
 			return nil
 		}
 		o.Failures = 0
 		if report.Gone {
-			j.gone(wanted, kind)
+			j.gone(wanted)
 			return nil
 		}
 		if moved && write != nil && write.Name == arr.WriteAdd {
 			// Not a deletion, and the other server may still deliver it.
-			j.block(wanted, "The "+in.name+" server was changed and does not have this title.", "")
+			j.block(wanted, "Server settings changed. An administrator needs to check this request.", "The "+in.name+" server changed and does not have this title.")
 			return nil
 		}
 		if moved {
@@ -338,7 +377,7 @@ func (j *job) clear(ctx context.Context, o *order, write *arr.Write, address str
 
 // gone ends parts whose title someone deleted from the service. Files it had
 // may stay behind, so those get time to be found.
-func (j *job) gone(wanted []*part, kind string) {
+func (j *job) gone(wanted []*part) {
 	for _, p := range wanted {
 		if !p.OnDiskAt.IsZero() {
 			if p.LostAt.IsZero() {
@@ -349,7 +388,7 @@ func (j *job) gone(wanted []*part, kind string) {
 				continue
 			}
 		}
-		p.State, p.View = partGone, view{Phase: ended, Label: "Removed from " + kind}
+		p.State, p.View = partGone, view{Phase: ended, Label: "Removed before arrival"}
 	}
 }
 
@@ -366,10 +405,12 @@ func (j *job) request(o *order, wanted []*part) arr.Order {
 			out.Seasons = append(out.Seasons, p.Season)
 		}
 	}
-	for _, season := range j.library.seasonDetails(out.Seasons) {
-		j.data.learn(season)
+	if len(out.Seasons) > 0 {
+		for _, season := range j.library.seasonDetails() {
+			j.data.learn(season)
+		}
+		out.SeasonDetails = j.data.Seasons
 	}
-	out.SeasonDetails = j.data.Seasons
 	return out
 }
 
@@ -395,16 +436,16 @@ func (j *job) send(ctx context.Context, o *order, write *arr.Write, wanted []*pa
 		o.Refused, o.Refusals = j.now(), o.Refusals+1
 		j.at(o.Refused.Add(refusalPause(o.Refusals)))
 		for _, p := range wanted {
-			p.View = view{Phase: attention, Label: "Needs attention", Reason: kind + " turned the request down. An administrator has to look at it."}
+			p.View = view{Phase: attention, Reason: "This request could not be placed. An administrator needs to check it."}
 		}
 		if message == "" {
 			message = "no reason given"
 		}
-		j.trouble = append(j.trouble, "was turned down by "+kind+": "+message)
+		j.trouble = append(j.trouble, "was rejected by "+kind+": "+message)
 		return errNotSent
 	}
 	// It may have arrived. The note stays, and the due time already saved.
-	slog.WarnContext(ctx, "the outcome of a change is unknown", "request", j.record.GetId(), "service", kind, "change", write.Name, "error", err)
+	logProblem(ctx, slog.LevelWarn, "the outcome of a change is unknown", "request", j.record.GetId(), "service", kind, "change", write.Name, "error", err)
 	j.at(o.Note.SentAt.Add(settleTime))
 	return errNotSent
 }
@@ -427,7 +468,12 @@ func (j *job) apply(ctx context.Context, o *order, wanted []*part, report arr.Re
 		if p.State != open || j.hidden(o, p) {
 			continue
 		}
-		p.View = describe(unit, kind, searches, j.mediaType() == series)
+		p.View = describe(unit, searches, j.mediaType() == series)
+		if unit.State == arr.Pending {
+			j.awaitAdd(o, p, kind)
+			continue
+		}
+		p.AddingAt = time.Time{}
 		if unit.State == arr.OnDisk {
 			if p.OnDiskAt.IsZero() {
 				p.OnDiskAt = j.now()
@@ -451,13 +497,37 @@ func (j *job) apply(ctx context.Context, o *order, wanted []*part, report arr.Re
 	return nil
 }
 
+// awaitAdd waits for the service to finish adding a title. That takes seconds,
+// or minutes while it is busy, and it can fail for good.
+func (j *job) awaitAdd(o *order, p *part, kind string) {
+	if o.Note.EntryID == 0 {
+		j.later(soon) // the add is still to be sent
+		return
+	}
+	if p.AddingAt.IsZero() {
+		p.AddingAt = j.now()
+	}
+	switch waited := j.now().Sub(p.AddingAt); {
+	case waited >= addPatience:
+		p.View = view{Phase: attention, Reason: "This is taking longer than expected. An administrator needs to check it."}
+		j.trouble = append(j.trouble, "needs attention: "+kind+" has not finished adding it")
+		j.later(whileStuck)
+	case waited >= 30*time.Minute:
+		j.later(10 * time.Minute)
+	case waited >= 5*time.Minute:
+		j.later(time.Minute)
+	default:
+		j.later(soon)
+	}
+}
+
 // awaitScan waits for a downloaded file to appear in the library.
 func (j *job) awaitScan(p *part, kind string) {
 	waited := j.now().Sub(p.OnDiskAt)
 	switch {
 	case waited >= scanPatience:
-		p.View = view{Phase: attention, Label: "Not in the library", Reason: kind + " has the files, but Silo has not found them."}
-		j.trouble = append(j.trouble, "was downloaded, but Silo does not find it. Check that Silo can see "+kind+"'s folder")
+		p.View = view{Phase: attention, Label: "Not in the library", Reason: "It finished downloading, but Silo has not found it yet. An administrator needs to check it."}
+		j.trouble = append(j.trouble, "was downloaded, but Silo has not found it. Check that Silo can access "+kind+"'s folder")
 		j.later(whileStuck)
 	case waited >= 30*time.Minute:
 		j.later(15 * time.Minute)
@@ -473,12 +543,10 @@ func (j *job) pace(p *part, unit arr.Unit) {
 		if p.WantedAt.IsZero() {
 			p.WantedAt = j.now()
 		}
-	} else if unit.State != arr.Pending {
+	} else {
 		p.WantedAt = time.Time{}
 	}
 	switch unit.State {
-	case arr.Pending:
-		j.later(soon)
 	case arr.Downloading:
 		j.later(whileDownloading)
 	case arr.Wanted, arr.Retrying:
@@ -507,7 +575,7 @@ func (j *job) pace(p *part, unit arr.Unit) {
 // on by itself once the cause is gone.
 func (j *job) block(wanted []*part, reason, detail string) {
 	for _, p := range wanted {
-		p.View = view{Phase: attention, Label: "Needs attention", Reason: clipText(reason)}
+		p.View = view{Phase: attention, Reason: clipText(reason)}
 	}
 	if detail == "" {
 		detail = reason
@@ -518,17 +586,17 @@ func (j *job) block(wanted []*part, reason, detail string) {
 
 // outage waits for a service that does not answer. It says nothing about the
 // title, so what the service knows of stays as it was shown.
-func (j *job) outage(o *order, wanted []*part, kind string, err error) {
+func (j *job) outage(o *order, wanted []*part, err error) {
 	o.Failures++
 	j.later(min(time.Minute<<min(o.Failures-1, 5), longestOutage))
 	if o.sent() {
 		return
 	}
 	for _, p := range wanted {
-		p.View = view{Phase: waiting, Label: "Waiting for " + kind}
-		if unavailable, ok := errors.AsType[*arr.UnavailableError](err); ok {
-			p.View.Detail = unavailable.Reason
-		}
+		p.View = view{Phase: waiting, Label: "Waiting for server", Detail: "The server is unavailable. Silo keeps trying and sends this request automatically."}
+	}
+	if unavailable, ok := errors.AsType[*arr.UnavailableError](err); ok && o.Failures >= outagePatience {
+		j.trouble = append(j.trouble, "is still waiting to be sent: "+unavailable.Reason)
 	}
 }
 
@@ -550,7 +618,7 @@ func (j *job) announce(ctx context.Context) {
 			}
 			j.tell(ctx, "requester", "available", "available:"+o.Version, text+".")
 		case all(partGone):
-			j.tell(ctx, "requester", "failed", "gone:"+o.Version+":"+attempt, title+" was removed from "+arr.KindLabel(slotFor(j.mediaType(), o.Version).kind)+" before it arrived.")
+			j.tell(ctx, "requester", "failed", "gone:"+o.Version+":"+attempt, title+" was removed before it arrived.")
 		}
 	}
 	for _, text := range j.trouble {
@@ -576,7 +644,7 @@ func (j *job) tell(ctx context.Context, audience, kind, key, text string) {
 	if err := j.host.Notify(ctx, &pluginv1.NotifyRequestRequest{
 		RecordId: j.record.GetId(), Audience: audience, Kind: kind, Text: clipText(text), DedupeKey: key,
 	}); err != nil {
-		slog.WarnContext(ctx, "a notification was not sent", "request", j.record.GetId(), "kind", kind, "error", err)
+		logProblem(ctx, slog.LevelWarn, "a notification was not sent", "request", j.record.GetId(), "kind", kind, "error", err)
 		return
 	}
 	j.data.Told = append(j.data.Told, key)
@@ -589,7 +657,7 @@ const maxTold = 50
 
 func (j *job) askApproval(ctx context.Context) {
 	j.tell(ctx, "approvers", "submitted", "submitted:"+strconv.Itoa(j.data.Asked),
-		quoted(j.record.GetTitle())+" was requested"+j.versionWords()+" and waits for approval.")
+		quoted(j.record.GetTitle())+" was requested"+j.versionWords()+" and is waiting for approval.")
 }
 
 func (j *job) versionWords() string {
@@ -666,7 +734,7 @@ func (j *job) save(ctx context.Context, due time.Time) error {
 		case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_STALE:
 			return errStale
 		case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_PERMISSION:
-			j.data.End = &ending{Kind: endAccess, Reason: "The person who asked may not request this any more."}
+			j.data.End = &ending{Kind: endAccess, Reason: "The requester no longer has permission to request this."}
 			j.dropIntent()
 		case pluginv1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_APPROVAL:
 			if !j.data.open() {

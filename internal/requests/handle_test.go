@@ -114,9 +114,9 @@ func TestEntryDeletedWhileWaiting(t *testing.T) {
 	w.deliver()
 	w.radarr.Delete(438631)
 	w.pass(time.Hour)
-	w.shows(id, ended, "Removed from Radarr")
+	w.shows(id, ended, "Removed before arrival")
 	w.offers(id, actRetry)
-	w.told("requester failed: “Dune” (2021) was removed from Radarr before it arrived.")
+	w.told("requester failed: “Dune” (2021) was removed before it arrived.")
 	w.pass(48 * time.Hour)
 	if got := w.radarr.Count(addMovie); got != 1 {
 		t.Fatalf("%d adds: the plugin ordered a removed movie again by itself", got)
@@ -139,7 +139,7 @@ func TestSeriesDeletedWhileWaiting(t *testing.T) {
 	w.sonarr.Delete(arcTVDB)
 	w.pass(48 * time.Hour)
 	w.shows(id, done, "Available")
-	if got := w.record(id).Detail; got != "Season 2 was removed from Sonarr." {
+	if got := w.record(id).Detail; got != "Season 2 was removed before arrival." {
 		t.Errorf("detail = %q", got)
 	}
 	if got := w.sonarr.Count(addSeries); got != 1 {
@@ -218,7 +218,7 @@ func TestOnlyThe4KCopyIsDeleted(t *testing.T) {
 	if got := w.record(id).Detail; got != "4K was deleted." {
 		t.Errorf("detail = %q", got)
 	}
-	if got := w.parts(id); !slices.Equal(got, []string{"Standard: Available", "4K: Removed. It was deleted from the library."}) {
+	if got := w.parts(id); !slices.Equal(got, []string{"Standard: Available", "4K: It was deleted from the library."}) {
 		t.Errorf("parts = %q", got)
 	}
 	if resp := w.act(bob, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune}); resp.GetRefused().GetCode() != requestsystem.RefusedAvailable {
@@ -234,7 +234,7 @@ func TestOnlyOneSeasonIsDeleted(t *testing.T) {
 	w.inLibrary(arcane, seriesFacts(join(season(1, 1080), season(2, 1080))))
 	w.shows(id, done, "Available")
 	w.inLibrary(arcane, seriesFacts(season(2, 1080)))
-	if got := w.parts(id); !slices.Equal(got, []string{"Season 1: Removed. It was deleted from the library.", "Season 2: Available"}) {
+	if got := w.parts(id); !slices.Equal(got, []string{"Season 1: It was deleted from the library.", "Season 2: Available"}) {
 		t.Errorf("parts = %q", got)
 	}
 	w.request(bob, arcane, nil, 1)
@@ -260,7 +260,7 @@ func TestFileBeingReplacedIsNotDeleted(t *testing.T) {
 	w.request(bob, arcane, nil, 1)
 
 	w.inLibrary(arcane, seriesFacts(season(2, 1080)))
-	if got := w.parts(id); !slices.Equal(got, []string{"Season 1: Removed. It was deleted from the library.", "Season 2: Available"}) {
+	if got := w.parts(id); !slices.Equal(got, []string{"Season 1: It was deleted from the library.", "Season 2: Available"}) {
 		t.Errorf("parts once the loss is certain = %q", got)
 	}
 }
@@ -319,7 +319,7 @@ func TestTheAPIKeyIsNotCarriedElsewhere(t *testing.T) {
 	if asked != 0 {
 		t.Error("the plugin followed a redirect with its API key")
 	}
-	w.shows(id, waiting, "Waiting for Radarr")
+	w.shows(id, waiting, "Waiting for server")
 }
 
 func TestOrderWaitsForAServiceThatIsDown(t *testing.T) {
@@ -327,8 +327,12 @@ func TestOrderWaitsForAServiceThatIsDown(t *testing.T) {
 	w.radarr.Intercept(down)
 	id := w.request(alice, dune, []string{standard, uhd})
 	w.pass(3 * time.Hour)
-	if got := w.parts(id); !slices.Equal(got, []string{"Standard: Waiting for Radarr. Radarr is not answering.", "4K: Searching"}) {
+	if got := w.parts(id); !slices.Equal(got, []string{"Standard: Waiting for server. The server is unavailable. Silo keeps trying and sends this request automatically.", "4K: Searching"}) {
 		t.Errorf("parts = %q", got)
+	}
+	w.told("approvers failed: “Dune” (2021) is still waiting to be sent: Radarr is not answering.")
+	if len(w.host.told) != 1 {
+		t.Errorf("told %q, want one message about the outage", w.host.told)
 	}
 	w.radarr.Intercept(nil)
 	w.pass(time.Hour)
@@ -390,7 +394,7 @@ func TestChangedServiceAddress(t *testing.T) {
 		w.radarr.Delete(438631)
 		w.configure(func(s settings) { s["radarr"].URL = w.radarr.URL })
 		w.pass(2 * time.Hour)
-		w.shows(id, ended, "Removed from Radarr")
+		w.shows(id, ended, "Removed before arrival")
 	})
 }
 
@@ -479,7 +483,7 @@ func TestSeasonsOfASeriesSonarrHas(t *testing.T) {
 	w.shows(id, working, "Searching")
 	w.inLibrary(arcane, seriesFacts(join(season(1, 1080), season(2, 1080))))
 	w.shows(id, waiting, "Not released yet")
-	if got := w.record(id).Detail; got != "1 of 2 are available. Season 3: The next episode airs on 1 April 2027." {
+	if got := w.record(id).Detail; got != "1 of 2 available. Season 3: The next episode airs on 1 April 2027." {
 		t.Errorf("detail = %q", got)
 	}
 }
@@ -544,7 +548,7 @@ func TestSlowAddIsWaitedFor(t *testing.T) {
 	w.sonarr.SlowAdd = true
 	id := w.request(alice, arcane, nil, 1)
 	w.pass(20 * time.Minute)
-	w.shows(id, working, "Adding to Sonarr")
+	w.shows(id, working, "Getting ready")
 	w.sonarr.FinishAdds()
 	w.pass(time.Minute)
 	w.shows(id, working, "Searching")
@@ -576,7 +580,7 @@ func TestMonitorMoviesOffNeverSearches(t *testing.T) {
 			}
 			id := w.request(alice, dune, nil)
 			w.pass(24 * time.Hour)
-			label := "Added to Radarr"
+			label := "Waiting to start"
 			if test.monitored {
 				label = "Waiting for a release"
 			}
@@ -653,10 +657,10 @@ func TestRefusedAdd(t *testing.T) {
 	id := w.request(alice, dune, nil)
 	w.deliver()
 	w.shows(id, attention, "Needs attention")
-	if reason := w.record(id).Reason; strings.Contains(reason, "/gone") {
-		t.Errorf("the requester reads a server path: %q", reason)
+	if told := strings.Join(w.host.told, " "); strings.Contains(w.record(id).Reason+told+string(w.record(id).Data), "gone") {
+		t.Errorf("a server path was stored: %q, %q, %s", w.record(id).Reason, told, w.record(id).Data)
 	}
-	w.told("approvers failed: “Dune” (2021) was turned down by Radarr: Root folder '/gone' does not exist.")
+	w.told("approvers failed: “Dune” (2021) was rejected by Radarr: Root folder '…' does not exist.")
 	w.pass(48 * time.Hour)
 	if got := w.radarr.Count(addMovie); got > 8 {
 		t.Errorf("%d tries in two days", got)
@@ -698,7 +702,7 @@ func TestMonitoringTurnedOffInRadarrIsLeftOff(t *testing.T) {
 	w.deliver()
 	w.radarr.Change(438631, func(m *arrtest.Movie) { m.Monitored = false })
 	w.pass(24 * time.Hour)
-	w.shows(id, attention, "Not monitored")
+	w.shows(id, attention, "On hold")
 	if w.radarr.Movie(438631).Monitored {
 		t.Fatal("the plugin overruled an administrator")
 	}
@@ -817,7 +821,7 @@ func TestRequesterLosesAccessBeforeTheOrder(t *testing.T) {
 	w.radarr.Intercept(down) // approved, but not started at Radarr
 	w.deliver()
 	w.radarr.Intercept(nil)
-	w.shows(id, waiting, "Waiting for Radarr")
+	w.shows(id, waiting, "Waiting for server")
 
 	w = newWorld(t)
 	w.radarr.Put(arrtest.Movie{TMDBID: 438631, Title: "Dune", Profile: arrtest.ProfileHD, Release: start.AddDate(0, 0, 10)})
@@ -843,7 +847,7 @@ func TestApprovalNeededByTheTimeItStarts(t *testing.T) {
 	if got := w.radarr.Commands(); len(got) != 0 {
 		t.Errorf("searched without approval: %v", got)
 	}
-	w.told("approvers submitted: “Dune” (2021) was requested and waits for approval.")
+	w.told("approvers submitted: “Dune” (2021) was requested and is waiting for approval.")
 	w.do(boss, kindApprove, id)
 	w.deliver()
 	w.shows(id, working, "Searching")

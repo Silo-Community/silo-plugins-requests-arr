@@ -5,9 +5,9 @@
   "silo_api_version": "v1",
   "presentation": {
     "display_name": "Silo Requests",
-    "summary": "Take movie and series requests and get them with Radarr and Sonarr.",
-    "description_markdown": "A complete request system. People ask for movies, series or single seasons in Standard or 4K; requests are approved or declined in Silo, ordered from Radarr and Sonarr, and followed until the title is in the library.",
-    "setup_markdown": "Install the plugin and choose Silo Requests as the request system in Silo's request settings. Then open **Requests: servers** in the admin menu and add Radarr, Sonarr or both. Add a 4K server of its own for each to offer 4K.",
+    "summary": "Handle movie and series requests with Radarr and Sonarr.",
+    "description_markdown": "People can request movies, series, or specific seasons in Standard or 4K. Requests are approved or declined in Silo, sent to Radarr and Sonarr, and tracked until they arrive in the library.",
+    "setup_markdown": "Install the plugin and select Silo Requests as the request system in Silo's request settings. Then open **Requests: servers** in the admin menu to add Radarr, Sonarr, or both. To offer 4K, add a separate 4K Radarr or 4K Sonarr server.",
     "homepage_url": "https://github.com/Silo-Community/silo-plugins-requests-arr",
     "source_url": "https://github.com/Silo-Community/silo-plugins-requests-arr",
     "support_url": "https://github.com/Silo-Community/silo-plugins-requests-arr/issues",
@@ -52,32 +52,32 @@
       "type": "http_routes.v1",
       "id": "settings",
       "display_name": "Settings page",
-      "description": "Sets up the Radarr and Sonarr servers."
+      "description": "Configure Radarr and Sonarr servers."
     }
   ],
   "global_config_schema": [
     {
       "key": "radarr",
       "title": "Radarr",
-      "description": "Where movies are ordered. Use the plugin's own settings page to change it.",
+      "description": "Radarr server for Standard movies. Configure this in Requests: servers.",
       "json_schema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"writeOnly\":true},\"root_folder\":{\"type\":\"string\"},\"quality_profile_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"search_on_add\":{\"type\":\"boolean\"},\"monitor_movies\":{\"type\":\"boolean\"},\"minimum_availability\":{\"type\":\"string\"},\"monitor\":{\"type\":\"string\"},\"series_type\":{\"type\":\"string\"},\"season_folder\":{\"type\":\"boolean\"},\"metadata_language\":{\"type\":\"integer\"},\"anime_enabled\":{\"type\":\"boolean\"},\"anime_root_folder\":{\"type\":\"string\"},\"anime_quality_profile_id\":{\"type\":\"integer\"},\"anime_tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"additionalProperties\":false}"
     },
     {
       "key": "radarr_4k",
       "title": "4K Radarr",
-      "description": "Where 4K movies are ordered. Use the plugin's own settings page to change it.",
+      "description": "Radarr server for 4K movies. Configure this in Requests: servers.",
       "json_schema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"writeOnly\":true},\"root_folder\":{\"type\":\"string\"},\"quality_profile_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"search_on_add\":{\"type\":\"boolean\"},\"monitor_movies\":{\"type\":\"boolean\"},\"minimum_availability\":{\"type\":\"string\"},\"monitor\":{\"type\":\"string\"},\"series_type\":{\"type\":\"string\"},\"season_folder\":{\"type\":\"boolean\"},\"metadata_language\":{\"type\":\"integer\"},\"anime_enabled\":{\"type\":\"boolean\"},\"anime_root_folder\":{\"type\":\"string\"},\"anime_quality_profile_id\":{\"type\":\"integer\"},\"anime_tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"additionalProperties\":false}"
     },
     {
       "key": "sonarr",
       "title": "Sonarr",
-      "description": "Where series are ordered. Use the plugin's own settings page to change it.",
+      "description": "Sonarr server for Standard series. Configure this in Requests: servers.",
       "json_schema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"writeOnly\":true},\"root_folder\":{\"type\":\"string\"},\"quality_profile_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"search_on_add\":{\"type\":\"boolean\"},\"monitor_movies\":{\"type\":\"boolean\"},\"minimum_availability\":{\"type\":\"string\"},\"monitor\":{\"type\":\"string\"},\"series_type\":{\"type\":\"string\"},\"season_folder\":{\"type\":\"boolean\"},\"metadata_language\":{\"type\":\"integer\"},\"anime_enabled\":{\"type\":\"boolean\"},\"anime_root_folder\":{\"type\":\"string\"},\"anime_quality_profile_id\":{\"type\":\"integer\"},\"anime_tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"additionalProperties\":false}"
     },
     {
       "key": "sonarr_4k",
       "title": "4K Sonarr",
-      "description": "Where 4K series are ordered. Use the plugin's own settings page to change it.",
+      "description": "Sonarr server for 4K series. Configure this in Requests: servers.",
       "json_schema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"writeOnly\":true},\"root_folder\":{\"type\":\"string\"},\"quality_profile_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"search_on_add\":{\"type\":\"boolean\"},\"monitor_movies\":{\"type\":\"boolean\"},\"minimum_availability\":{\"type\":\"string\"},\"monitor\":{\"type\":\"string\"},\"series_type\":{\"type\":\"string\"},\"season_folder\":{\"type\":\"boolean\"},\"metadata_language\":{\"type\":\"integer\"},\"anime_enabled\":{\"type\":\"boolean\"},\"anime_root_folder\":{\"type\":\"string\"},\"anime_quality_profile_id\":{\"type\":\"integer\"},\"anime_tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"additionalProperties\":false}"
     }
   ],

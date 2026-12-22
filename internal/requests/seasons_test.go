@@ -50,7 +50,7 @@ func TestTheFormListsTheSeasons(t *testing.T) {
 	w := newWorld(t)
 	form := w.pick(alice, true, nil).GetForm()
 	seasons := field(form, fieldSeasons)
-	if seasons.GetType() != "multiselect" || seasons.GetRequired() || !strings.Contains(seasons.GetHelp(), "none for the whole series") {
+	if seasons.GetType() != "multiselect" || seasons.GetRequired() || !strings.Contains(seasons.GetHelp(), "unselected to request the whole series") {
 		t.Errorf("the seasons field = %v", seasons)
 	}
 	if got := options(form, fieldSeasons); !slices.Equal(got, []string{"Season 1 (3 episodes)", "Season 2 (3 episodes)", "Season 3", "Specials (1 episode)"}) {
@@ -106,8 +106,8 @@ func TestSeasonsTheFormRulesOut(t *testing.T) {
 		code, want string
 	}{
 		{[]string{"1"}, requestsystem.RefusedAvailable, "Season 1 of “Arcane” (2021) is already in your library."},
-		{[]string{"1", "3"}, requestsystem.RefusedAvailable, "Season 1 of “Arcane” (2021) is already in your library. Ask for the other seasons."},
-		{[]string{"2", "3"}, requestsystem.RefusedRequested, "Season 2 of “Arcane” (2021) is already requested. Ask for the other seasons."},
+		{[]string{"1", "3"}, requestsystem.RefusedAvailable, "Season 1 of “Arcane” (2021) is already in your library. Request the other seasons instead."},
+		{[]string{"2", "3"}, requestsystem.RefusedRequested, "Season 2 of “Arcane” (2021) is already requested. Request the other seasons instead."},
 	} {
 		got := w.pick(alice, false, []string{standard}, test.seasons...).GetRefused()
 		if got.GetCode() != test.code || got.GetMessage() != test.want {

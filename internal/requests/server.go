@@ -45,10 +45,10 @@ func New(host func() Host) *Server {
 
 // Configure takes the saved settings when the plugin starts. An entry that
 // cannot be read does not stop the plugin: it has to run to be set up again.
-func (s *Server) Configure(_ context.Context, entries []*pluginv1.ConfigEntry) error {
+func (s *Server) Configure(ctx context.Context, entries []*pluginv1.ConfigEntry) error {
 	read, err := readSettings(entries)
 	if err != nil {
-		slog.Error("some settings could not be read", "error", err)
+		logProblem(ctx, slog.LevelError, "some settings could not be read", "error", err)
 	}
 	s.settings.Store(&read)
 	return nil
@@ -82,7 +82,7 @@ func (s *Server) Describe(context.Context, *pluginv1.DescribeRequestSystemReques
 	}
 	if len(with4K) > 0 {
 		out.Permissions = []*pluginv1.RequestPermission{{
-			Key: requestsystem.Permission4K, Name: "Request 4K", Description: "Ask for a 4K copy.",
+			Key: requestsystem.Permission4K, Name: "Request 4K", Description: "Request the 4K version.",
 			MediaTypes: with4K, Suggested: pluginv1.RequestPermissionLevel_REQUEST_PERMISSION_LEVEL_APPROVAL,
 		}}
 	}

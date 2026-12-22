@@ -63,10 +63,22 @@ type SeasonNote struct {
 	In []int `json:"in"` // Sonarr seasons
 	// Episodes are episode IDs when the season is only a part of In.
 	Episodes []int `json:"episodes,omitempty"`
-	// Short: Sonarr does not list all of its episodes yet.
+	// Short: Sonarr does not list all of its episodes yet, and those that are
+	// missing have to be placed once it does.
 	Short    bool `json:"short,omitempty"`
 	Placed   bool `json:"placed,omitempty"`
 	Searched bool `json:"searched,omitempty"`
+	// PutBack: it was found switched off after it was placed, and turned on once
+	// more. HadFiles: Sonarr had a file of it.
+	PutBack  bool `json:"put_back,omitempty"`
+	HadFiles bool `json:"had_files,omitempty"`
+}
+
+// Unplaced reports whether something of a requested season still has to be
+// monitored in Sonarr.
+func (n *OrderNote) Unplaced(season int) bool {
+	s := n.Seasons[season]
+	return s == nil || !s.Placed || s.Short
 }
 
 // Begin notes a write that is about to be sent.
@@ -253,7 +265,8 @@ func UnavailableReason(name string, err error) string {
 }
 
 // Refused reports whether the service turned a write down and changed nothing,
-// and what it said. After any other error the write may still have happened.
+// and what it said, without folders and addresses. After any other error the
+// write may still have happened.
 // exists reports that the title is already there.
 func Refused(err error) (message string, exists, refused bool) {
 	status, ok := errors.AsType[*httpclient.StatusError](err)
@@ -275,10 +288,13 @@ func Refused(err error) (message string, exists, refused bool) {
 			exists = exists || failure.ErrorCode == "MovieExistsValidator" || failure.ErrorCode == "SeriesExistsValidator"
 			messages = append(messages, failure.ErrorMessage)
 		}
-		return strings.Join(messages, " "), exists, true
+		return RedactText(strings.Join(messages, " ")), exists, true
 	}
-	return status.Message, false, true
+	return RedactText(status.Message), false, true
 }
+
+// settingsReason is what a requester reads about settings they cannot change.
+const settingsReason = "An administrator needs to update the server settings before this request can continue."
 
 // checkProfile refuses to order with a quality profile that does not fit the
 // version. A profile that lets a person without 4K access fetch 4K would get
@@ -291,7 +307,7 @@ func (c *OrderClient) checkProfile(ctx context.Context, id int, uhd, existing bo
 	i := slices.IndexFunc(profiles, func(p QualityProfileResource) bool { return p.ID == id })
 	if i < 0 {
 		return &BlockedError{
-			Reason: "An administrator has to choose another quality profile for " + c.name() + ".",
+			Reason: settingsReason,
 			Detail: c.name() + " no longer has the quality profile in the plugin's settings.",
 		}
 	}
@@ -300,7 +316,7 @@ func (c *OrderClient) checkProfile(ctx context.Context, id int, uhd, existing bo
 		return nil
 	}
 	blocked := &BlockedError{
-		Reason: "An administrator has to check the quality profile in " + c.name() + ".",
+		Reason: settingsReason,
 		Detail: fmt.Sprintf("%s: the quality profile “%s” %s.", c.name(), profiles[i].Name, problem),
 	}
 	if existing {
@@ -323,7 +339,7 @@ func (c *OrderClient) instanceFor(anime bool) Instance {
 func (c *OrderClient) checkSettings(in Instance) error {
 	if in.QualityProfileID == nil || in.RootFolder == "" {
 		return &BlockedError{
-			Reason: "An administrator has to finish setting up " + c.name() + ".",
+			Reason: settingsReason,
 			Detail: "Choose a quality profile and a root folder for " + c.name() + " in the plugin's settings.",
 		}
 	}

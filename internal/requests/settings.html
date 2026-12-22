@@ -63,14 +63,14 @@ dialog::backdrop { background: rgb(0 0 0 / .6); }
 <body>
 <main>
   <h1>Radarr and Sonarr servers</h1>
-  <p class="quiet">Movies go to Radarr and series to Sonarr. Add a 4K server to let people ask for 4K as well.</p>
+  <p class="quiet">Movies go to Radarr and series go to Sonarr. Add a 4K server to offer 4K requests.</p>
   <noscript><p>This page needs JavaScript.</p></noscript>
   <p id="page-status" role="status" class="status">Loading…</p>
   <div id="servers"></div>
 </main>
 <dialog id="confirm" aria-labelledby="confirm-title">
   <h2 id="confirm-title"></h2>
-  <p>Requests for it wait until a server is set up again. The server itself is not changed.</p>
+  <p>Open requests for this server will pause until you set one up again. Nothing on the server itself is changed.</p>
   <div class="row">
     <button type="button" class="danger" id="confirm-yes">Remove</button>
     <button type="button" id="confirm-no">Keep it</button>
@@ -97,10 +97,10 @@ async function call(path, body) {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
   } catch {
-    return { error: "Silo is not answering. Try again." };
+    return { error: "Silo is not responding. Try again." };
   }
   if (response.status === 401 || response.status === 403) {
-    return { error: "Your sign-in has run out. Open this page from Silo again." };
+    return { error: "Your session expired. Open this page from Silo again." };
   }
   try {
     return await response.json();
@@ -193,12 +193,12 @@ function serverCard(server) {
     tagBox("anime_tags", "Anime tags"));
   const details = el("div", { hidden: true },
     field("quality_profile_id", "Quality profile", el("select", { required: true }),
-      server.is_4k ? "It has to allow 2160p." : "It must not allow 2160p, or people without 4K access could get 4K."),
+      server.is_4k ? "Must allow 2160p." : "Must not allow 2160p, or people without 4K access could get 4K."),
     field("root_folder", "Root folder", el("select", { required: true })),
     tagBox("tags", "Tags"));
   if (server.kind === "radarr") {
     details.append(
-      tick("monitor_movies", "Monitor movies", "When off, movies are added and nothing is searched until someone starts it in Radarr."),
+      tick("monitor_movies", "Monitor movies", "When off, movies are added unmonitored and will not be searched until you start them in Radarr."),
       tick("search_on_add", "Search right away", "When off, Radarr waits for new releases to appear."),
       field("minimum_availability", "Minimum availability", choose("minimum_availability",
         [{ value: "announced", label: "Announced" }, { value: "inCinemas", label: "In cinemas" }, { value: "released", label: "Released" }],
@@ -207,7 +207,7 @@ function serverCard(server) {
     details.append(
       tick("search_on_add", "Search right away", "When off, Sonarr waits for new releases to appear."),
       field("monitor", "Episodes to get for a whole series", choose("monitor",
-        monitors.map(([value, label]) => ({ value, label })), settings.monitor), "A request for single seasons gets only those."),
+        monitors.map(([value, label]) => ({ value, label })), settings.monitor), "Requests for specific seasons only get those seasons."),
       field("series_type", "Series type", choose("series_type",
         [{ value: "standard", label: "Standard" }, { value: "daily", label: "Daily" }, { value: "anime", label: "Anime" }], settings.series_type)),
       tick("season_folder", "Use season folders"),
@@ -252,7 +252,7 @@ function serverCard(server) {
       control.setAttribute("aria-invalid", "true");
       if (!first || control.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING) first = control;
     }
-    if (first) { say("Check the marked settings.", "bad"); first.focus(); }
+    if (first) { say("Fix the marked settings and try again.", "bad"); first.focus(); }
     return false;
   }
   async function busy(button, text, work) {
@@ -274,7 +274,7 @@ function serverCard(server) {
     controls.tags.fillTags(found.tags);
     controls.anime_tags.fillTags(found.tags);
     if (controls.metadata_language) {
-      fill(controls.metadata_language, [...none("Sonarr's own choice"), ...found.languages], settings.metadata_language || "");
+      fill(controls.metadata_language, [...none("Sonarr default"), ...found.languages], settings.metadata_language || "");
       controls.metadata_language.closest(".field").hidden = found.languages.length === 0;
     }
     details.hidden = false;

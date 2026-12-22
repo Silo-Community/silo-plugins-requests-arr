@@ -45,7 +45,7 @@ func (s *Server) Handle(ctx context.Context, req *pluginv1.HandleRequestEventsRe
 	for _, event := range req.GetEvents() {
 		found, err := w.records(ctx, event)
 		if err != nil {
-			slog.ErrorContext(ctx, "reading the requests of an event failed", "event", event.GetId(), "error", err)
+			logProblem(ctx, slog.LevelError, "reading the requests of an event failed", "event", event.GetId(), "error", err)
 			failed[event.GetId()] = true
 			continue
 		}
@@ -73,7 +73,7 @@ func (s *Server) Handle(ctx context.Context, req *pluginv1.HandleRequestEventsRe
 			defer func() { <-slots }()
 			seenTo, err := w.look(ctx, id, isDue[id])
 			if err != nil {
-				slog.ErrorContext(ctx, "working on a request failed", "request", id, "error", err)
+				logProblem(ctx, slog.LevelError, "working on a request failed", "request", id, "error", err)
 				return
 			}
 			mu.Lock()
@@ -144,7 +144,7 @@ func (w *worker) withdraw(ctx context.Context, event *pluginv1.RequestWatchlistR
 			if data.Origin != "watchlist" || data.End != nil || data.sent() || !data.open() {
 				return nil
 			}
-			data.End = &ending{Kind: endCancelled, Reason: "It was taken off the watchlist."}
+			data.End = &ending{Kind: endCancelled, Reason: "Removed from watchlist."}
 			return w.save(ctx, record, data, time.Time{})
 		})
 		if err != nil {

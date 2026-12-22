@@ -101,7 +101,7 @@ func (c *OrderClient) lookupSeries(ctx context.Context, term string, matches fun
 	}
 	i := slices.IndexFunc(found, func(s lookedUpSeries) bool { return s.TVDBID > 0 && matches(s) })
 	if i < 0 {
-		return lookedUpSeries{}, &BlockedError{Reason: "Sonarr does not know this series."}
+		return lookedUpSeries{}, &BlockedError{Reason: "This series could not be found. An administrator needs to check it.", Detail: "Sonarr does not know this series."}
 	}
 	return found[i], nil
 }
@@ -121,14 +121,24 @@ func (c *OrderClient) addSeries(ctx context.Context, o Order, note *OrderNote) (
 	}
 	// Seasons with an air date are found once Sonarr lists the episodes, under
 	// whatever number it has for them.
-	if len(o.Seasons) > 0 && !datedSeasons(o.Request) && !slices.ContainsFunc(found.Seasons, func(s seasonResource) bool { return slices.Contains(o.Seasons, s.SeasonNumber) }) {
-		return nil, &BlockedError{Reason: "Sonarr does not list any of the requested seasons yet."}
+	dated := slices.ContainsFunc(o.SeasonDetails, func(d SeasonDetail) bool {
+		_, ok := d.premiere()
+		return ok && d.Number > 0 && slices.Contains(o.Seasons, d.Number)
+	})
+	if len(o.Seasons) > 0 && !dated && !slices.ContainsFunc(found.Seasons, func(s seasonResource) bool { return slices.Contains(o.Seasons, s.SeasonNumber) }) {
+		return nil, &BlockedError{Reason: "None of the requested seasons are listed yet. Silo checks again about once an hour.", Detail: "Sonarr does not list any of the requested seasons yet."}
 	}
 	payload := found.seriesResource
 	payload.ID = 0
 	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
-	if _, err := payload.configure(readCtx, c.client, o.Request, in); err != nil {
+	if o.placesLater() {
+		err = payload.configureSettings(readCtx, c.client, in)
+		payload.monitorNothing()
+	} else {
+		_, err = payload.configure(readCtx, c.client, o.Request, in)
+	}
+	if err != nil {
 		return nil, c.unavailable(err)
 	}
 	return &Write{Name: WriteAdd, do: func(ctx context.Context) error {
@@ -188,15 +198,25 @@ func (c *OrderClient) planSeasons(ctx context.Context, o Order, note *OrderNote,
 				}
 			}
 		}
-		if note.Sent == WriteAdd && !datedSeasons(o.Request) && c.wantsSearch() {
+		if note.Sent == WriteAdd && !o.placesLater() && c.wantsSearch() {
 			season.Searched = true // the add searches the seasons it monitors
+		}
+		off, err := season.switchedOff(ctx, series, reader, units[number])
+		if err != nil {
+			return Report{}, nil, err
+		}
+		if off && !season.PutBack {
+			// Another write of the series can have undone this one: Sonarr takes
+			// all season switches at once, and another server may have read them
+			// before this season was turned on. Off again, a person did it.
+			season.Placed, season.PutBack, off = false, true, false
 		}
 		if !season.Placed {
 			place = append(place, number)
 		} else if !season.Searched {
 			search = append(search, number)
 		}
-		report.Units[number] = c.episodeState(ctx, note, series, units[number], season, queue)
+		report.Units[number] = c.episodeState(ctx, note, series, units[number], season, queue, off)
 	}
 	if note.Sent != WriteSearch {
 		note.Sent = ""
@@ -239,67 +259,63 @@ func (c *OrderClient) locateSeasons(ctx context.Context, o Order, note *OrderNot
 	if len(open) == 0 {
 		return nil
 	}
-	var aired []episodeResource
-	if datedSeasons(o.Request) {
-		var regular []episodeResource
-		for _, season := range series.Seasons {
-			if season.SeasonNumber <= 0 {
-				continue
-			}
-			episodes, err := reader.season(ctx, season.SeasonNumber)
-			if err != nil {
-				return err
-			}
-			regular = append(regular, episodes...)
-		}
-		aired = inAirDateOrder(regular)
+	finder, err := c.newSeasonFinder(ctx, o, series, reader)
+	if err != nil {
+		return err
 	}
 	for _, number := range open {
-		located, err := locate(ctx, o, series, reader, aired, number)
-		if err != nil {
-			return err
-		}
-		if before := note.Seasons[number]; before != nil && located != nil {
+		before, located := note.Seasons[number], finder.locate(number)
+		switch {
+		case located == nil:
+			if before != nil && !before.Placed && !before.PutBack {
+				delete(note.Seasons, number) // nothing was changed for it yet
+			}
+			continue
+		case before != nil:
 			// More episodes appeared: place them, and search what is new.
 			same := slices.Equal(before.In, located.In) && slices.Equal(before.Episodes, located.Episodes)
 			located.Placed, located.Searched = before.Placed && same, before.Searched && same
+			located.PutBack, located.HadFiles = before.PutBack, before.HadFiles
 		}
-		if located != nil {
-			note.Seasons[number] = located
-		}
+		note.Seasons[number] = located
 	}
 	return nil
 }
 
-// locate returns where one requested season is, or nil when Sonarr does not
-// list it.
-func locate(ctx context.Context, o Order, series seriesEntry, reader *episodeReader, aired []episodeResource, number int) (*SeasonNote, error) {
-	if match, short, ok := matchByAirDate(aired, o.Request, number); ok {
-		out := &SeasonNote{Short: short}
-		ids := map[int]int{}
-		for _, e := range match {
-			ids[e.SeasonNumber]++
-			out.Episodes = append(out.Episodes, e.ID)
+// switchedOff reports whether a placed season is no longer monitored as a
+// whole. An administrator can give up on single episodes, and Sonarr can stop
+// monitoring those whose files were deleted. Neither counts.
+func (s *SeasonNote) switchedOff(ctx context.Context, series seriesEntry, reader *episodeReader, episodes []episodeResource) (bool, error) {
+	files := slices.ContainsFunc(episodes, func(e episodeResource) bool { return e.HasFile })
+	deleted := s.HadFiles && !files
+	s.HadFiles = s.HadFiles || files
+	if !s.Placed || deleted {
+		return false, nil
+	}
+	if !series.Monitored {
+		return true, nil
+	}
+	for _, in := range s.In {
+		all, err := reader.season(ctx, in)
+		if err != nil {
+			return false, err
 		}
-		out.In = slices.Sorted(maps.Keys(ids))
-		whole := true
-		for in, count := range ids {
-			episodes, err := reader.season(ctx, in)
-			if err != nil {
-				return nil, err
+		own, monitored := 0, false
+		for _, e := range episodes {
+			if e.SeasonNumber == in {
+				own++
+				monitored = monitored || e.Monitored
 			}
-			whole = whole && count == len(episodes)
 		}
-		if whole {
-			out.Episodes = nil
+		if own == len(all) {
+			season, ok := series.season(in)
+			monitored = !ok || season.Monitored
 		}
-		slices.Sort(out.Episodes)
-		return out, nil
+		if !monitored {
+			return true, nil
+		}
 	}
-	if _, ok := series.season(number); !ok {
-		return nil, nil
-	}
-	return &SeasonNote{In: []int{number}}, nil
+	return false, nil
 }
 
 // placeSeasons names the write that monitors the seasons to place, or nil when
@@ -337,6 +353,10 @@ func (c *OrderClient) placeSeasons(ctx context.Context, o Order, note *OrderNote
 	return c.monitorSeries(ctx, o, series, flags, episodes, len(place) > 0 && !series.Monitored, false)
 }
 
+// seriesWrites lets one change of a series run at a time. Two requests for
+// seasons of one series are worked on side by side.
+var seriesWrites keyLock
+
 // monitorSeries names the next write that turns on what is off: first the
 // series and its season flags, then single episodes. Turning a season's flag
 // on makes Sonarr monitor all of its episodes, so those are read again.
@@ -356,13 +376,23 @@ func (c *OrderClient) monitorSeries(ctx context.Context, o Order, series seriesE
 			}
 		}
 	}
-	if len(flags) == 0 && !seriesOff && !newSeasons {
-		return &Write{Name: WriteMonitor, finish: notSearched, do: func(ctx context.Context) error {
-			return c.client.DoJSON(ctx, http.MethodPut, "/api/v3/episode/monitor", map[string]any{"episodeIds": episodes, "monitored": true}, nil)
-		}}, nil
-	}
 	path := "/api/v3/series/" + strconv.Itoa(series.ID)
-	return &Write{Name: WriteMonitor, finish: notSearched, do: func(ctx context.Context) error {
+	alone := func(do func(context.Context) error) func(context.Context) error {
+		return func(ctx context.Context) error {
+			unlock, err := seriesWrites.lock(ctx, strings.TrimRight(c.in.BaseURL, "/")+path)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			return do(ctx)
+		}
+	}
+	if len(flags) == 0 && !seriesOff && !newSeasons {
+		return &Write{Name: WriteMonitor, finish: notSearched, do: alone(func(ctx context.Context) error {
+			return c.client.DoJSON(ctx, http.MethodPut, "/api/v3/episode/monitor", map[string]any{"episodeIds": episodes, "monitored": true}, nil)
+		})}, nil
+	}
+	return &Write{Name: WriteMonitor, finish: notSearched, do: alone(func(ctx context.Context) error {
 		// Sonarr replaces the whole series, so send back what it has now.
 		var raw map[string]any
 		if err := c.client.GetJSON(ctx, path, &raw); err != nil {
@@ -383,7 +413,7 @@ func (c *OrderClient) monitorSeries(ctx context.Context, o Order, series seriesE
 			}
 		}
 		return c.client.DoJSON(ctx, http.MethodPut, path, raw, nil)
-	}}, nil
+	})}, nil
 }
 
 // searchEpisodes names the search for the aired episodes among candidates that
@@ -479,8 +509,9 @@ func (cmd serviceCommand) searches(seriesID int, e episodeResource) bool {
 }
 
 // episodeState sums up a requested season. Like Sonarr, it leaves out missing
-// episodes that are not monitored, so an administrator can give up on one.
-func (c *OrderClient) episodeState(ctx context.Context, note *OrderNote, series seriesEntry, episodes []episodeResource, season *SeasonNote, queue []QueueResource) Unit {
+// episodes that are not monitored, so an administrator can give up on one. off
+// is whether the whole season was turned off.
+func (c *OrderClient) episodeState(ctx context.Context, note *OrderNote, series seriesEntry, episodes []episodeResource, season *SeasonNote, queue []QueueResource, off bool) Unit {
 	var unit Unit
 	released, wanted := 0, false
 	for _, e := range episodes {
@@ -518,6 +549,8 @@ func (c *OrderClient) episodeState(ctx context.Context, note *OrderNote, series 
 		return unit
 	}
 	switch {
+	case off:
+		unit.State = Unmonitored
 	case released == 0:
 		unit.State = Unreleased
 	case season.Placed && (!series.Monitored || !wanted):

@@ -83,10 +83,28 @@ func (s shelf) complete(p partKey, any bool) bool {
 	return have > 0 && missing == 0
 }
 
+// whole reports whether every episode of a season is there, also those that
+// air later. count is how many Silo knew of when it was requested.
+func (s shelf) whole(p partKey, any bool, count int) bool {
+	have, known := 0, 0
+	for _, season := range s.facts.GetSeasons() {
+		if int(season.GetNumber()) != p.season {
+			continue
+		}
+		for _, episode := range season.GetEpisodes() {
+			known++
+			if fits(episode.GetFiles(), p.version, any) {
+				have++
+			}
+		}
+	}
+	return have > 0 && have >= max(known, count)
+}
+
 // seasonDetails describe the seasons as Silo numbers them, for a download
 // service that numbers them differently. Only a series that is in the library
 // has them; for others there is what came with the request.
-func (s shelf) seasonDetails(seasons []int) []arr.SeasonDetail {
+func (s shelf) seasonDetails() []arr.SeasonDetail {
 	var out []arr.SeasonDetail
 	for _, season := range s.facts.GetSeasons() {
 		detail := arr.SeasonDetail{Number: int(season.GetNumber()), EpisodeCount: len(season.GetEpisodes())}
@@ -94,12 +112,9 @@ func (s shelf) seasonDetails(seasons []int) []arr.SeasonDetail {
 			if date := episode.GetAirDate(); date != "" && (detail.FirstAirDate == "" || date < detail.FirstAirDate) {
 				detail.FirstAirDate = date
 			}
+			detail.LastAirDate = max(detail.LastAirDate, episode.GetAirDate())
 		}
-		for _, wanted := range seasons {
-			if wanted == detail.Number && detail.FirstAirDate != "" {
-				out = append(out, detail)
-			}
-		}
+		out = append(out, detail)
 	}
 	return out
 }

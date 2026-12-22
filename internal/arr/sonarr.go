@@ -211,30 +211,14 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 // series. byAirDate reports a season request matched by air date: the series
 // is then added with nothing monitored, for adoptSeries to finish.
 func (series *seriesResource) configure(ctx context.Context, client *httpclient.Client, req Request, integration Instance) (byAirDate bool, err error) {
-	search := searchOnAdd(integration)
-	series.RootFolderPath = integration.RootFolder
-	series.QualityProfileID = *integration.QualityProfileID
-	series.SeasonFolder = BoolOption(integration.Options, "season_folder", true)
-	series.Monitored = BoolOption(integration.Options, "monitored", true)
-	series.SeriesType = StringOption(integration.Options, "series_type", "standard")
-	series.Tags = integration.Tags
-	if series.Language, err = metadataLanguage(ctx, client, integration); err != nil {
+	if err := series.configureSettings(ctx, client, integration); err != nil {
 		return false, err
 	}
 	if datedSeasons(req) {
-		// Sonarr lists the episodes to match only after it adds the series,
-		// so it is added with nothing monitored or searched and its seasons
-		// are monitored once matched (see adoptSeries).
-		seasons := make([]seasonResource, 0, len(series.Seasons))
-		for _, season := range series.Seasons {
-			seasons = append(seasons, seasonResource{SeasonNumber: season.SeasonNumber})
-		}
-		series.Monitored = true
-		series.Seasons = seasons
-		series.MonitorNewItems = "none"
-		series.AddOptions = addSeriesOptions{}
+		series.monitorNothing()
 		return true, nil
 	}
+	search := searchOnAdd(integration)
 	if len(req.Seasons) > 0 {
 		seasons, err := monitorOnlySeasons(series.Seasons, req.Seasons)
 		if err != nil {
@@ -264,6 +248,32 @@ func (series *seriesResource) configure(ctx context.Context, client *httpclient.
 		SearchForCutoffUnmetEpisodes: BoolOption(integration.Options, "search_for_cutoff_unmet", false),
 	}
 	return false, nil
+}
+
+// configureSettings sets what the connection alone decides about a new series.
+func (series *seriesResource) configureSettings(ctx context.Context, client *httpclient.Client, integration Instance) (err error) {
+	series.RootFolderPath = integration.RootFolder
+	series.QualityProfileID = *integration.QualityProfileID
+	series.SeasonFolder = BoolOption(integration.Options, "season_folder", true)
+	series.Monitored = BoolOption(integration.Options, "monitored", true)
+	series.SeriesType = StringOption(integration.Options, "series_type", "standard")
+	series.Tags = integration.Tags
+	series.Language, err = metadataLanguage(ctx, client, integration)
+	return err
+}
+
+// monitorNothing adds the series with nothing monitored or searched. Sonarr
+// lists the episodes to match only after it adds the series, so its seasons
+// are monitored once they are matched.
+func (series *seriesResource) monitorNothing() {
+	seasons := make([]seasonResource, 0, len(series.Seasons))
+	for _, season := range series.Seasons {
+		seasons = append(seasons, seasonResource{SeasonNumber: season.SeasonNumber})
+	}
+	series.Monitored = true
+	series.Seasons = seasons
+	series.MonitorNewItems = "none"
+	series.AddOptions = addSeriesOptions{}
 }
 
 // searchOnAdd reports whether the connection searches for what it adds.

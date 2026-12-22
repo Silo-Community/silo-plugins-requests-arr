@@ -85,7 +85,7 @@ func (a *Admin) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) (*p
 		}
 		return a.remove(ctx, in), nil
 	}
-	return problem(http.StatusNotFound, "There is no such page."), nil
+	return problem(http.StatusNotFound, "Page not found."), nil
 }
 
 // settingsForm is a server as the page sends it.
@@ -187,7 +187,7 @@ func load(ctx context.Context, in slot, given service) (*choices, map[string]str
 		if status.Code(err) == codes.InvalidArgument { // another application, by name
 			return map[string]string{"url": status.Convert(err).Message()}
 		}
-		slog.WarnContext(ctx, "a connection test failed", "server", in.key, "error", err)
+		logProblem(ctx, slog.LevelWarn, "a connection test failed", "server", in.key, "error", err)
 		return map[string]string{"url": arr.UnavailableReason(name, err)}
 	}
 	kind, label, err := arr.DetectService(ctx, client)
@@ -205,7 +205,7 @@ func load(ctx context.Context, in slot, given service) (*choices, map[string]str
 	for _, folder := range folders {
 		one := pick{Value: folder.Path, Label: folder.Path}
 		if !folder.Accessible {
-			one.Label += " (" + name + " cannot open it)"
+			one.Label += " (" + name + " cannot access it)"
 		}
 		out.Folders = append(out.Folders, one)
 	}
@@ -255,7 +255,7 @@ func (a *Admin) save(ctx context.Context, in slot, given service) *pluginv1.Hand
 		}
 		// One server holds a title once, so it cannot have it in two versions.
 		if saved != nil && saved.address() == given.address() {
-			return invalid(map[string]string{"url": "This is the " + other.name + " server. 4K needs a server of its own."})
+			return invalid(map[string]string{"url": "Already used for " + other.name + ". Standard and 4K need separate servers."})
 		}
 	}
 	found, wrong := load(ctx, in, given)
@@ -277,7 +277,7 @@ func (s *service) check(in slot, found *choices) map[string]string {
 		case i < 0:
 			wrong[field] = missing
 		case from[i].Problem != "" && in.version == uhd:
-			wrong[field] = "This profile " + from[i].Problem + "."
+			wrong[field] = "This profile " + from[i].Problem + ". Choose one that allows 2160p."
 		case from[i].Problem != "":
 			wrong[field] = "This profile " + from[i].Problem + ". Choose one without 2160p, or people without 4K access could get 4K."
 		}
@@ -332,8 +332,8 @@ func (a *Admin) store(ctx context.Context, in slot, saved *service) *pluginv1.Ha
 	if saved != nil {
 		var err error
 		if value, err = saved.config(); err != nil {
-			slog.ErrorContext(ctx, "encoding the settings failed", "server", in.key, "error", err)
-			return problem(http.StatusInternalServerError, "The settings could not be saved.")
+			logProblem(ctx, slog.LevelError, "encoding the settings failed", "server", in.key, "error", err)
+			return problem(http.StatusInternalServerError, "Could not save the settings. Try again.")
 		}
 	}
 	config := a.config()
@@ -341,8 +341,8 @@ func (a *Admin) store(ctx context.Context, in slot, saved *service) *pluginv1.Ha
 		return problem(http.StatusServiceUnavailable, "Silo has not connected to the plugin yet. Try again in a moment.")
 	}
 	if err := config.SetGlobalConfigEntry(ctx, in.key, value); err != nil {
-		slog.ErrorContext(ctx, "saving the settings failed", "server", in.key, "error", err)
-		return problem(http.StatusBadGateway, "Silo did not save the settings. Try again.")
+		logProblem(ctx, slog.LevelError, "saving the settings failed", "server", in.key, "error", err)
+		return problem(http.StatusBadGateway, "Silo could not save the settings. Try again.")
 	}
 	next := maps.Clone(a.server.current())
 	delete(next, in.key)

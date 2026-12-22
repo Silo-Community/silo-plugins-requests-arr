@@ -70,7 +70,7 @@ func Test4KIsOnlyOfferedToThoseWhoMayHaveIt(t *testing.T) {
 		t.Errorf("that form was answered with %v", resp)
 	}
 	resp = w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune, Values: values(fieldVersions, anys(uhd))})
-	if got := resp.GetRefused().GetMessage(); got != "You may not request 4K." {
+	if got := resp.GetRefused().GetMessage(); got != "You do not have permission to request 4K." {
 		t.Errorf("answer = %v", resp)
 	}
 	if resp := w.act(alice, create(dune)); resp.GetDone() == nil {
@@ -151,7 +151,7 @@ func TestATitleIsRequestedOnce(t *testing.T) {
 
 	w.request(alice, arcane, nil, 1)
 	w.request(bob, arcane, nil, 2)
-	if got := refusal(w, boss, arcane, nil, 2, 3); got != "Season 2 of “Arcane” (2021) is already requested. Ask for the other seasons." {
+	if got := refusal(w, boss, arcane, nil, 2, 3); got != "Season 2 of “Arcane” (2021) is already requested. Request the other seasons instead." {
 		t.Errorf("overlapping seasons: %q", got)
 	}
 	if got := refusal(w, boss, arcane, nil); !strings.HasPrefix(got, "Seasons 1 and 2 of “Arcane” (2021) are already requested.") {
@@ -211,7 +211,7 @@ func TestApproval(t *testing.T) {
 	w.deliver()
 	w.shows(id, waiting, "Waiting for approval")
 	w.offers(id, actApprove, actDecline, actCancel)
-	w.told("approvers submitted: “Dune” (2021) was requested in Standard and 4K and waits for approval.")
+	w.told("approvers submitted: “Dune” (2021) was requested in Standard and 4K and is waiting for approval.")
 	if got := w.changes(); got != 0 {
 		t.Fatalf("%d changes before the approval", got)
 	}
@@ -264,7 +264,7 @@ func TestCancel(t *testing.T) {
 	late := w.request(alice, dune, nil)
 	w.deliver()
 	w.do(alice, kindCancel, late)
-	if got := w.record(late).Detail; got != "Radarr keeps the title and may still download it." {
+	if got := w.record(late).Detail; got != "It was already sent and may still download." {
 		t.Errorf("detail = %q", got)
 	}
 	if w.radarr.Movie(438631) == nil {
@@ -273,6 +273,34 @@ func TestCancel(t *testing.T) {
 }
 
 // What did not arrive ends with the request, and what did stays available.
+// Apps have their own words for the usual states and buttons, in the language
+// of whoever looks.
+func TestUsualWordsAreLeftToTheApps(t *testing.T) {
+	w := newWorld(t)
+	w.host.grants[alice]["request"] = needsAsking
+	id := w.request(alice, dune, nil)
+	check := func(phase pluginv1.RequestPhase) {
+		t.Helper()
+		r := w.record(id)
+		if r.Phase != phase || r.Label != "" {
+			t.Errorf("the request shows %v %q, want %v and no word", r.Phase, r.Label, phase)
+		}
+		for _, action := range r.Actions {
+			if action.Label != "" {
+				t.Errorf("the button for %v says %q", action.Kind, action.Label)
+			}
+		}
+	}
+	check(waiting)
+	w.do(boss, kindApprove, id)
+	w.inLibrary(dune, movieFacts(1080))
+	w.pass(time.Minute)
+	check(done)
+	w.inLibrary(dune, movieFacts())
+	w.pass(time.Minute)
+	check(removed)
+}
+
 func TestPartsEndWithTheRequest(t *testing.T) {
 	both := []string{standard, uhd}
 	for name, test := range map[string]struct {
@@ -284,7 +312,7 @@ func TestPartsEndWithTheRequest(t *testing.T) {
 			id := w.request(alice, dune, both)
 			w.do(boss, kindDecline, id, fieldReason, "Too long.")
 			return id
-		}, []string{"Standard: ENDED Declined 0/0", "4K: ENDED Declined 0/0"}},
+		}, []string{"Standard: ENDED  0/0", "4K: ENDED  0/0"}},
 		"withdrawn while it waits": {func(w *world) string {
 			w.host.grants[alice]["request"] = needsAsking
 			id := w.request(alice, dune, nil)
@@ -302,7 +330,7 @@ func TestPartsEndWithTheRequest(t *testing.T) {
 			}
 			w.do(alice, kindCancel, id)
 			return id
-		}, []string{"Standard: DONE Available 0/0", "4K: ENDED Cancelled 0/0"}},
+		}, []string{"Standard: DONE  0/0", "4K: ENDED Cancelled 0/0"}},
 	} {
 		w := newWorld(t)
 		id := test.end(w)
