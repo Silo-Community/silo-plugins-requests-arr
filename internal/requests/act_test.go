@@ -272,6 +272,23 @@ func TestCancel(t *testing.T) {
 	}
 }
 
+// Someone presses a button while the plugin saves its own work.
+func TestActionMeetsThePluginsOwnWrite(t *testing.T) {
+	for _, kind := range []pluginv1.RequestActionKind{kindApprove, kindDecline, kindCancel} {
+		w := newWorld(t)
+		w.host.grants[alice]["request"] = needsAsking
+		id := w.request(alice, dune, nil)
+		w.host.before = func() error {
+			w.host.before = nil
+			_, _, err := w.host.Commit(t.Context(), update(w.record(id).RequestRecord), "")
+			return err
+		}
+		if resp := w.do(boss, kind, id); resp.GetDone() == nil {
+			t.Errorf("%v: %v", kind, resp)
+		}
+	}
+}
+
 // What did not arrive ends with the request, and what did stays available.
 // Apps have their own words for the usual states and buttons, in the language
 // of whoever looks.

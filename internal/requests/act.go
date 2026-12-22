@@ -36,7 +36,15 @@ func (s *Server) Act(ctx context.Context, req *pluginv1.RequestActionRequest) (*
 	if req.GetKind() == pluginv1.RequestActionKind_REQUEST_ACTION_KIND_CREATE {
 		return s.create(ctx, host, req)
 	}
-	return s.change(ctx, host, req)
+	// The plugin's own work may write the request between the read and the
+	// commit. That takes nothing back of what the person saw, so it is tried
+	// again. When a decision came in between, it stays stale.
+	for tries := 1; ; tries++ {
+		answer, err := s.change(ctx, host, req)
+		if answer.GetStale() == nil || tries == 3 {
+			return answer, err
+		}
+	}
 }
 
 func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestActionRequest) (*pluginv1.RequestActionResponse, error) {

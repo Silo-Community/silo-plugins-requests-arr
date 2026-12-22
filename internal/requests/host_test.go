@@ -391,7 +391,7 @@ func (h *fakeHost) update(write *pluginv1.RequestRecord, token string) (*hostRec
 	started := old.started && old.Approval != pendingApproval && next.Phase != waiting && next.Phase != ended
 	next.started = started || delivered(next.Phase)
 	var mustHold []string
-	if reopens || next.started && !started {
+	if reopens || approves || next.started && !started {
 		mustHold = next.Permissions
 	}
 	if len(mustHold) > 0 || !started && next.Phase != ended {
