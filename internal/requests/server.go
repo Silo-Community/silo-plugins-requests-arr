@@ -78,7 +78,7 @@ func (s *Server) Describe(context.Context, *pluginv1.DescribeRequestSystemReques
 	}
 	if len(out.MediaTypes) == 0 {
 		out.MediaTypes = []string{movie, series}
-		out.Ready, out.Problem = false, "Add a Radarr or Sonarr server on the plugin's settings page."
+		out.Ready, out.Problem = false, "Add a Radarr or Sonarr server in Settings > Requests."
 	}
 	if len(with4K) > 0 {
 		out.Permissions = []*pluginv1.RequestPermission{{

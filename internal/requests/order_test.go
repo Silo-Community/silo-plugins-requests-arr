@@ -266,13 +266,12 @@ func TestLogsNameNoServer(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&out, nil)))
 	defer slog.SetDefault(before)
 
-	p := newAdminPage(t)
-	w := p.w
+	w := newWorld(t)
 	w.request(alice, dune, nil)
 	w.radarr.Intercept(func(rw http.ResponseWriter, r *http.Request) bool { return r.Method == http.MethodPost && down(rw, r) })
 	w.deliver()
 	w.radarr.Intercept(down)
-	p.admin.check(t.Context(), slots[0], *w.config["radarr"])
+	w.check(t, "radarr", form(w.radarr.URL, nil), false)
 
 	for _, line := range []string{"the outcome of a change is unknown", "a connection test failed"} {
 		if !strings.Contains(out.String(), line) {

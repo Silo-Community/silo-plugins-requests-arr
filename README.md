@@ -35,12 +35,16 @@ and which requests need approval.
 
 ### Set it up
 
-1. Install the plugin and select it as Silo's request system.
-2. Open **Requests: servers** in the admin menu.
-3. Enter the address and API key for Radarr, Sonarr, or both, then select
-   **Connect**. Choose a quality profile and a root folder, and save.
+1. Install the plugin.
+2. Open **Settings > Requests** and choose Silo Requests under **Run requests
+   with**.
+3. On the same page, open **Radarr** or **Sonarr** under **Plugin settings**.
+   Enter the address and API key, then select **Check connection**. Choose a
+   quality profile and a root folder, and save.
 4. To offer 4K, add a separate 4K Radarr or 4K Sonarr server. Each server can
    hold a title only once, so one server cannot serve both versions.
+
+If you change a server's address, you must enter its API key again.
 
 A Standard quality profile must not allow 2160p, so people without 4K access
 cannot receive 4K versions. A 4K profile must allow 2160p. The plugin checks

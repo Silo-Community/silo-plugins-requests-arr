@@ -197,30 +197,8 @@ func decodeService(value map[string]any) (*service, error) {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}
+	out.URL, out.APIKey = strings.TrimRight(strings.TrimSpace(out.URL), "/"), strings.TrimSpace(out.APIKey)
 	return &out, nil
-}
-
-// config is the service as Silo stores it.
-func (s *service) config() (map[string]any, error) {
-	raw, err := json.Marshal(s)
-	if err != nil {
-		return nil, err
-	}
-	var out map[string]any
-	return out, json.Unmarshal(raw, &out)
-}
-
-// MarshalJSON writes empty lists as lists, which the configuration's schema
-// asks for.
-func (s service) MarshalJSON() ([]byte, error) {
-	type plain service
-	if s.Tags == nil {
-		s.Tags = []int{}
-	}
-	if s.AnimeTags == nil {
-		s.AnimeTags = []int{}
-	}
-	return json.Marshal(plain(s))
 }
 
 // versions are what a person can choose for a media type. 4K is an addition

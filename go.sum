@@ -1,5 +1,5 @@
-github.com/Silo-Server/silo-plugin-sdk v0.41.1-0.20261222040130-0f1376410a1e h1:7kMxEFNWnZMD0pNxkDTHzR8/DjfYnRDK2ZSOzrwR8P4=
-github.com/Silo-Server/silo-plugin-sdk v0.41.1-0.20261222040130-0f1376410a1e/go.mod h1:mHdiRP2nojkpd8bIa4gK1uJ1WwyxMXmlqng5LL5Xhzw=
+github.com/Silo-Server/silo-plugin-sdk v0.41.1-0.20261222182904-bd20dd93bb9d h1:CphFpNiYdoId/gD0j3ulPDa3JQTWD2qLbVQ1GJzUm50=
+github.com/Silo-Server/silo-plugin-sdk v0.41.1-0.20261222182904-bd20dd93bb9d/go.mod h1:mHdiRP2nojkpd8bIa4gK1uJ1WwyxMXmlqng5LL5Xhzw=
 github.com/bufbuild/protocompile v0.14.1 h1:iA73zAf/fyljNjQKwYzUHD6AD4R8KMasmwa/FBatYVw=
 github.com/bufbuild/protocompile v0.14.1/go.mod h1:ppVdAIhbr2H8asPk6k4pY7t9zB1OU5DoEw9xY/FUi1c=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=

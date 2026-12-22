@@ -5,7 +5,6 @@ package main
 import (
 	_ "embed"
 
-	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtime"
 
 	"github.com/Silo-Community/silo-plugins-requests-arr/internal/requests"
@@ -23,12 +22,6 @@ func main() {
 		}
 		return nil
 	})
-	var routes pluginv1.HttpRoutesServer = requests.NewAdmin(system, func() requests.Config {
-		if host := runtime.Host(); host != nil {
-			return host
-		}
-		return nil
-	})
-	runtime.ServeManifestWithOptions(manifestJSON, version, runtime.CapabilityServers{HttpRoutes: routes},
-		runtime.WithRequestSystem(system), runtime.WithConfigure(system.Configure))
+	runtime.ServeManifestWithOptions(manifestJSON, version, runtime.CapabilityServers{},
+		runtime.WithRequestSystem(system), runtime.WithConfigure(system.Configure), runtime.WithConfigurationChecks(requests.Checks{}))
 }
