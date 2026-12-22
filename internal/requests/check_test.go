@@ -159,7 +159,7 @@ func TestCheckRemoval(t *testing.T) {
 
 func declared(t *testing.T) *pluginv1.PluginManifest {
 	t.Helper()
-	raw, err := os.ReadFile("../../silo-requests/manifest.json")
+	raw, err := os.ReadFile("../../manifest.json")
 	if err != nil {
 		t.Fatal(err)
 	}
