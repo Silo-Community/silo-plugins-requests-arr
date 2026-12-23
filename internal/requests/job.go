@@ -267,13 +267,12 @@ func (j *job) follow(ctx context.Context, o *order) error {
 		return nil
 	}
 
-	in := slotFor(j.mediaType(), o.Version)
-	kind := arr.KindLabel(in.kind)
-	found := j.settings.service(j.mediaType(), o.Version)
+	in, found, problem := j.settings.find(j.mediaType(), o.Version, o.Route)
 	if found == nil {
-		j.block(wanted, "This request is waiting on server setup. Ask an administrator for help.", "No "+in.name+" server is set up.")
+		j.block(wanted, "This request is waiting on server setup. Ask an administrator for help.", problem)
 		return nil
 	}
+	kind := arr.KindLabel(in.kind)
 	// The IDs in the note belong to the server the order went to. Another one
 	// is asked without them, and the note stays until it has the title.
 	note, fresh := &o.Note, arr.OrderNote{}
@@ -293,7 +292,11 @@ func (j *job) follow(ctx context.Context, o *order) error {
 		j.due = before // each look says anew when the next one is
 		report, write, err := client.Plan(ctx, request, note)
 		if blocked, ok := errors.AsType[*arr.BlockedError](err); ok {
-			j.block(wanted, blocked.Reason, blocked.Detail)
+			detail := blocked.Error()
+			if !in.isMain() {
+				detail = in.quoted() + ": " + detail
+			}
+			j.block(wanted, blocked.Reason, detail)
 			return nil
 		}
 		if err != nil {
@@ -311,7 +314,7 @@ func (j *job) follow(ctx context.Context, o *order) error {
 		}
 		if moved && write != nil && write.Name == arr.WriteAdd {
 			// Not a deletion, and the other server may still deliver it.
-			j.block(wanted, "Server settings changed. An administrator needs to check this request.", "The "+in.name+" server changed and does not have this title.")
+			j.block(wanted, "Server settings changed. An administrator needs to check this request.", "The "+in.quoted()+" server changed and does not have this title.")
 			return nil
 		}
 		if moved {
@@ -469,6 +472,7 @@ func (j *job) apply(ctx context.Context, o *order, wanted []*part, report arr.Re
 			continue
 		}
 		p.View = describe(unit, searches, j.mediaType() == series)
+		p.Failed = unit.State == arr.Failed
 		if unit.State == arr.Pending {
 			j.awaitAdd(o, p, kind)
 			continue

@@ -91,7 +91,7 @@ func ResolveInstance(pt PlannedTarget) Instance {
 		if len(in.AnimeTags) > 0 {
 			in.Tags = in.AnimeTags
 		}
-		if in.Kind == "sonarr" {
+		if in.Kind == "sonarr" && !in.FixedSeriesType {
 			in.Options["series_type"] = "anime"
 		}
 	}

@@ -616,7 +616,7 @@ func TestQualityProfileHasToFitTheVersion(t *testing.T) {
 	}{
 		"Standard that can fetch 4K": {"radarr", arrtest.ProfileAny, []string{standard}, "Radarr: the quality profile “Any” allows 4K."},
 		"4K that cannot":             {"radarr_4k", arrtest.ProfileHD, []string{uhd}, "Radarr: the quality profile “HD-1080p” does not allow 4K."},
-		"deleted profile":            {"radarr", 99, []string{standard}, "Radarr no longer has the quality profile in the plugin's settings."},
+		"deleted profile":            {"radarr", 99, []string{standard}, "Radarr no longer has the chosen quality profile."},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newWorld(t)

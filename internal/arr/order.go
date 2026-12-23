@@ -308,7 +308,7 @@ func (c *OrderClient) checkProfile(ctx context.Context, id int, uhd, existing bo
 	if i < 0 {
 		return &BlockedError{
 			Reason: settingsReason,
-			Detail: c.name() + " no longer has the quality profile in the plugin's settings.",
+			Detail: c.name() + " no longer has the chosen quality profile.",
 		}
 	}
 	problem := profiles[i].Misfit(uhd)
