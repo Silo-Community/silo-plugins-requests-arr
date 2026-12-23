@@ -79,8 +79,7 @@ Separately for Standard and 4K, each rule can set:
 - **Settings on that server.** Quality profile, root folder, tags, and minimum
   availability (movies) or series type (series). Any setting you leave unset
   stays as configured on the server, including its anime overrides.
-- **No 4K copy.** 4K is not offered for matching titles. A request for both
-  versions gets Standard only.
+- **No 4K copy.** 4K is not offered for matching titles.
 
 For each version, the first matching rule that chooses a server or "No 4K copy"
 decides. If no rule decides, the title goes to the main server. If there is no
@@ -89,9 +88,12 @@ Standard server.
 
 - The plugin saves the choice with the request. Approving a request or trying it
   again re-evaluates the current rules, but only for a version that has not been
-  sent yet, whose download failed, whose title was removed, or whose server is
-  no longer configured. Any other version stays on the server that already has
-  it.
+  sent yet, whose title was removed from its server, or whose server is no longer
+  configured. Any other version stays on its server, even after a failed
+  download, so two servers never look for the same title. To move it, delete the
+  title from the old server before trying again.
+- Silo keeps your rules if you uninstall the plugin, but not its servers. After
+  adding extra servers again, choose them again in the rules that used them.
 - If a rule names a server that was removed or belongs to the other version, or
   a quality profile that does not fit, the plugin sends nothing and notifies
   approvers. It never falls back to another server.

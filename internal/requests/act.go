@@ -63,15 +63,9 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 		return refuse("unknown_title", "Silo does not have enough information to request this title."), nil
 	}
 
-	choice, invalid := readChoice(req, planned)
+	choice, invalid := readChoice(req, offered)
 	if invalid != nil && !req.GetPreview() {
 		return &pluginv1.RequestActionResponse{Result: &pluginv1.RequestActionResponse_Invalid{Invalid: &pluginv1.RequestInvalid{FieldErrors: invalid}}}, nil
-	}
-	if len(choice.versions) == 0 && choice.without4K {
-		if !req.GetPreview() {
-			return refuse("no_4k", "4K is not available for "+quoted(title)+"."), nil
-		}
-		choice.versions, choice.versionsGiven = offered[:1], false
 	}
 	held, err := s.holdings(ctx, host, req, !current.offers4K(mediaType))
 	if err != nil {
@@ -123,9 +117,6 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 	message := "Requested."
 	if records[0].GetApproval() == pendingApproval {
 		message = "Sent for approval."
-	}
-	if choice.without4K {
-		message += " 4K is not available for this title."
 	}
 	return finished(records[0], message), nil
 }
@@ -206,23 +197,19 @@ type choice struct {
 	versionsGiven bool
 	seasons       []int // none for the whole series
 	fromList      bool  // the seasons were picked in a form that lists them
-	without4K     bool  // 4K was asked for, and a rule makes none
 }
 
 // maxSeasons is what fits in a record's unique keys: one per season and version.
 const maxSeasons = requestsystem.MaxUniqueKeys
 
-func readChoice(req *pluginv1.RequestActionRequest, planned plan) (choice, map[string]string) {
-	offered := planned.versions
+func readChoice(req *pluginv1.RequestActionRequest, offered []string) (choice, map[string]string) {
 	out := choice{versions: []string{standard}}
 	invalid := map[string]string{}
 	values := req.GetValues().GetFields()
 	if given, ok := values[fieldVersions]; ok {
 		out.versions, out.versionsGiven = nil, true
 		for _, version := range stringsOf(given) {
-			if version == uhd && planned.no4K {
-				out.without4K = true
-			} else if !slices.Contains(offered, version) {
+			if !slices.Contains(offered, version) {
 				invalid[fieldVersions] = versionName(version) + " cannot be requested."
 				if version != uhd {
 					invalid[fieldVersions] = "That version does not exist."
@@ -231,7 +218,7 @@ func readChoice(req *pluginv1.RequestActionRequest, planned plan) (choice, map[s
 				out.versions = append(out.versions, version)
 			}
 		}
-		if len(out.versions) == 0 && !out.without4K && invalid[fieldVersions] == "" {
+		if len(out.versions) == 0 && invalid[fieldVersions] == "" {
 			invalid[fieldVersions] = "Choose at least one version."
 		}
 		slices.SortFunc(out.versions, func(a, b string) int { return slices.Index(offered, a) - slices.Index(offered, b) })

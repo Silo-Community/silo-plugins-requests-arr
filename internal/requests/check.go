@@ -43,7 +43,7 @@ func (Checks) TestConfiguration(ctx context.Context, req *pluginv1.TestConfigura
 	}
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
-	if req.GetBeforeSave() && edited.URL == "" && edited.APIKey == "" {
+	if req.GetBeforeSave() && removes(in, edited, req) {
 		return checkRemoval(in, all), nil
 	}
 	if wrong := edited.checkConnection(); len(wrong) > 0 {
@@ -82,6 +82,17 @@ func stagedSettings(entries []*pluginv1.ConfigEntry, key string) (all settings, 
 		}
 	}
 	return all, edited, err
+}
+
+// removes reports whether an administrator is removing the server. A main one
+// is emptied for that; one in a list is deleted, and arrives without any field.
+func removes(in slot, edited *service, req *pluginv1.TestConfigurationRequest) bool {
+	if in.isMain() {
+		return edited.URL == "" && edited.APIKey == ""
+	}
+	return !slices.ContainsFunc(req.GetConfig(), func(entry *pluginv1.ConfigEntry) bool {
+		return entry.GetKey() == in.key && len(entry.GetValue().GetFields()) > 0
+	})
 }
 
 // checkRemoval keeps the main 4K server from being left on its own.

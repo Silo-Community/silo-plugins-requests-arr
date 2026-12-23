@@ -76,8 +76,6 @@ type part struct {
 	AnyFile bool `json:"any_file,omitempty"`
 	// Only4K: this Standard part is gone, and a 4K file is there instead.
 	Only4K bool `json:"only_4k,omitempty"`
-	// Failed: a download failed, and the service looks for no other.
-	Failed bool `json:"failed,omitempty"`
 	// OnDiskAt is when the service first had the files, LostAt when they were
 	// first found missing after that, and WantedAt when a search began.
 	// AddingAt is when the service was first seen adding the title.
@@ -467,17 +465,21 @@ func (d *recordData) again(s settings, mediaType string) {
 			}
 		}
 		if stuck {
-			*o = order{Version: o.Version, Route: o.Route, Parts: o.Parts, Stays: stays}
+			server := ""
+			if stays {
+				server = o.Server
+			}
+			*o = order{Version: o.Version, Route: o.Route, Server: server, Parts: o.Parts, Stays: stays}
 		}
 	}
 }
 
 // staysPut reports whether trying again must not take the order elsewhere: its
-// server has the title, and may be at work on it or have files of it.
+// server has the title, and can still fetch it, also after a failed download.
 func (o *order) staysPut(s settings, mediaType string) bool {
 	_, found, _ := s.find(mediaType, o.Version, o.Route)
 	if found == nil || o.Server != found.address() {
 		return false // it was never sent, or nobody follows it there any more
 	}
-	return slices.ContainsFunc(o.Parts, func(p *part) bool { return p.State == open && !p.Failed })
+	return o.open()
 }

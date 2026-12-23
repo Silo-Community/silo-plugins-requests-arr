@@ -330,6 +330,9 @@ func (j *job) follow(ctx context.Context, o *order) error {
 			return nil
 		}
 
+		if write.Name == arr.WriteAdd {
+			o.Server = "" // nothing of it is there
+		}
 		server := o.Server
 		if err := j.clear(ctx, o, write, found.address()); err != nil {
 			return err
@@ -337,7 +340,7 @@ func (j *job) follow(ctx context.Context, o *order) error {
 		j.due = before // send says when, if it fails
 		if err := j.send(ctx, o, write, wanted, kind); err != nil {
 			if o.Note.Sent == "" && o.Note.EntryID == 0 {
-				o.Server = server // nothing of it is there
+				o.Server = server
 			}
 			return nil //nolint:nilerr // send has said when to look again
 		}
@@ -472,7 +475,6 @@ func (j *job) apply(ctx context.Context, o *order, wanted []*part, report arr.Re
 			continue
 		}
 		p.View = describe(unit, searches, j.mediaType() == series)
-		p.Failed = unit.State == arr.Failed
 		if unit.State == arr.Pending {
 			j.awaitAdd(o, p, kind)
 			continue

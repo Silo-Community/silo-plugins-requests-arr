@@ -171,14 +171,13 @@ func TestARuleWithout4K(t *testing.T) {
 	if form := w.act(alice, preview).GetForm(); form == nil {
 		t.Error("a form that was open before the rule is not refreshed")
 	}
-	only := w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune, Values: values(fieldVersions, anys(uhd)), Rules: []*pluginv1.RequestRule{no4K}})
-	if got := only.GetRefused().GetMessage(); got != "4K is not available for “Dune” (2021)." {
-		t.Errorf("only 4K: %v", only)
+	for _, versions := range [][]any{anys(uhd), anys(standard, uhd)} {
+		answer := w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune, Values: values(fieldVersions, versions), Rules: []*pluginv1.RequestRule{no4K}})
+		if got := answer.GetInvalid().GetFieldErrors()[fieldVersions]; got != "4K cannot be requested." {
+			t.Errorf("%v: %v", versions, answer)
+		}
 	}
-	both := w.act(alice, &pluginv1.RequestActionRequest{Kind: kindCreate, Title: dune, Values: values(fieldVersions, anys(standard, uhd)), Rules: []*pluginv1.RequestRule{no4K}})
-	if got := both.GetDone().GetMessage(); got != "Requested. 4K is not available for this title." {
-		t.Errorf("both versions: %v", both)
-	}
+	w.requestBy(alice, dune, []string{standard}, no4K)
 	w.pass(time.Hour)
 	w.adds("radarr:1")
 
@@ -294,7 +293,7 @@ func TestRulesWhenARequestIsTriedAgain(t *testing.T) {
 			w.radarr.StopRedownloads()
 			w.radarr.SetQueue(arrtest.Download{ID: "a", EntryID: 101, Status: "failed", State: "failed"})
 			w.pass(time.Hour)
-		}, "radarr:1 more1:1"},
+		}, "radarr:1"},
 		"the title was removed": {func(w *world, id string) {
 			w.radarr.Delete(438631)
 			w.pass(time.Hour)
@@ -323,6 +322,20 @@ func TestRulesWhenARequestIsTriedAgain(t *testing.T) {
 			w.adds(test.adds)
 		})
 	}
+	t.Run("twice, with the first try blocked", func(t *testing.T) {
+		w := newWorld(t)
+		w.addRadarr("kids", standard)
+		id := w.requestBy(alice, dune, []string{standard})
+		w.pass(time.Hour)
+		w.radarr.Change(438631, func(m *arrtest.Movie) { m.Monitored, m.Profile = false, arrtest.ProfileAny })
+		w.pass(time.Hour)
+		for range 3 {
+			w.doBy(kindRetry, id, kids)
+			w.pass(time.Hour)
+			w.shows(id, attention, "Needs attention")
+		}
+		w.adds("radarr:1")
+	})
 	t.Run("at the server a rule had chosen", func(t *testing.T) {
 		w := newWorld(t)
 		radarr := w.addRadarr("kids", standard)
@@ -364,26 +377,6 @@ func TestRulesWhenARequestIsTriedAgain(t *testing.T) {
 		w.doBy(kindApprove, id, kids)
 		w.pass(time.Hour)
 		w.adds("radarr:1")
-	})
-	t.Run("one season failed and another is downloading", func(t *testing.T) {
-		w := newWorld(t)
-		w.addSonarr("anime", standard)
-		id := w.request(alice, arcane, []string{standard}, 1, 2)
-		w.pass(time.Hour)
-		w.host.mu.Lock()
-		data, err := decodeData(w.host.records[id].RequestRecord)
-		if err != nil {
-			t.Fatal(err)
-		}
-		first := data.Orders[0].Parts[0]
-		first.Failed, first.View = true, view{Phase: attention, Label: "Download failed"}
-		if err := data.render(w.host.records[id].RequestRecord, false); err != nil {
-			t.Fatal(err)
-		}
-		w.host.mu.Unlock()
-		w.doBy(kindRetry, id, toServer(standard, "more_sonarr/anime"))
-		w.pass(time.Hour)
-		w.adds("sonarr:1")
 	})
 }
 
@@ -598,6 +591,7 @@ func TestCheckOfOneMoreServer(t *testing.T) {
 		"no name":               {other.URL, map[string]any{"name": " "}, "name", "Enter a name."},
 		"name in use":           {other.URL, map[string]any{"name": "kids BOX"}, "name", "Another server has this name."},
 		"name of a main server": {other.URL, map[string]any{"name": "Radarr"}, "name", "Another server has this name."},
+		"no address":            {"", nil, "url", "Enter an address that starts with http:// or https://."},
 		"unknown version":       {other.URL, map[string]any{"version": "8k"}, "version", "Choose one from the list."},
 		"Standard that gets 4K": {other.URL, map[string]any{"quality_profile_id": arrtest.ProfileAny}, "quality_profile_id", "This profile allows 4K. Choose one without 2160p, or people without 4K access could get 4K."},
 		"4K that cannot":        {other.URL, map[string]any{"version": uhd}, "quality_profile_id", "This profile does not allow 4K. Choose one that allows 2160p."},
