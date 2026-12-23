@@ -51,6 +51,8 @@ type recordData struct {
 // order is one version of the title, at one service.
 type order struct {
 	Version string `json:"version"`
+	// Route is where a rule sends it, nil for the main server.
+	Route *route `json:"route,omitempty"`
 	// Server is the address the order went to. An entry ID means nothing at
 	// another one.
 	Server string        `json:"server,omitempty"`
@@ -61,6 +63,9 @@ type order struct {
 	Refusals int       `json:"refusals,omitempty"`
 	// Failures counts how often in a row the service could not be reached.
 	Failures int `json:"failures,omitempty"`
+	// Stays: it is tried again at the server that has it, whatever the rules
+	// say now. It matters until something is sent there again.
+	Stays bool `json:"stays,omitempty"`
 }
 
 // part is what a person follows on its own: a movie, a series or one season.
@@ -130,13 +135,13 @@ func (e *ending) label() string {
 	return "Cancelled"
 }
 
-func newData(origin string, versions []string, seasons []int) *recordData {
+func newData(origin string, versions []string, routes map[string]*route, seasons []int) *recordData {
 	data := &recordData{Version: dataVersion, Origin: origin}
 	if len(seasons) == 0 {
 		seasons = []int{arr.WholeTitle}
 	}
 	for _, version := range versions {
-		o := &order{Version: version}
+		o := &order{Version: version, Route: routes[version]}
 		for _, season := range seasons {
 			o.Parts = append(o.Parts, &part{Season: season, View: requested})
 		}
@@ -448,11 +453,11 @@ func (d *recordData) actions(phase pluginv1.RequestPhase, pending bool) []*plugi
 
 // again forgets what went wrong, so the next look at the service starts over:
 // an entry that is there is monitored and searched again, a missing one added.
-func (d *recordData) again() {
+func (d *recordData) again(s settings, mediaType string) {
 	d.End = nil
 	d.Attempt++
 	for _, o := range d.Orders {
-		stuck := false
+		stuck, stays := false, o.staysPut(s, mediaType)
 		for _, p := range o.Parts {
 			if p.State == partGone || p.State == open && p.View.Phase == attention {
 				stuck = true
@@ -460,7 +465,21 @@ func (d *recordData) again() {
 			}
 		}
 		if stuck {
-			*o = order{Version: o.Version, Parts: o.Parts}
+			server := ""
+			if stays {
+				server = o.Server
+			}
+			*o = order{Version: o.Version, Route: o.Route, Server: server, Parts: o.Parts, Stays: stays}
 		}
 	}
+}
+
+// staysPut reports whether trying again must not take the order elsewhere: its
+// server has the title, and can still fetch it, also after a failed download.
+func (o *order) staysPut(s settings, mediaType string) bool {
+	_, found, _ := s.find(mediaType, o.Version, o.Route)
+	if found == nil || o.Server != found.address() {
+		return false // it was never sent, or nobody follows it there any more
+	}
+	return o.open()
 }

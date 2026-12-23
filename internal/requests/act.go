@@ -54,7 +54,8 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 		return refuse("unsupported", "Only movies and series can be requested."), nil
 	}
 	current := s.current()
-	offered := current.versions(mediaType)
+	planned := current.plan(mediaType, req.GetRules())
+	offered := planned.versions
 	if len(offered) == 0 {
 		return refuse("not_set_up", plainKind(mediaType)+" cannot be requested yet. Ask an administrator to set this up."), nil
 	}
@@ -66,7 +67,7 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 	if invalid != nil && !req.GetPreview() {
 		return &pluginv1.RequestActionResponse{Result: &pluginv1.RequestActionResponse_Invalid{Invalid: &pluginv1.RequestInvalid{FieldErrors: invalid}}}, nil
 	}
-	held, err := s.holdings(ctx, host, req, len(offered) == 1)
+	held, err := s.holdings(ctx, host, req, !current.offers4K(mediaType))
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +94,7 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 		return refuse(requestsystem.RefusedAvailable, alreadyAvailable(title, choice.versions, there)+askForOthers), nil
 	}
 
-	data := newData(req.GetOrigin(), versions, choice.seasons)
+	data := newData(req.GetOrigin(), versions, planned.routes, choice.seasons)
 	if len(choice.seasons) > 0 {
 		data.learnAll(choice.seasons, req.GetTitleSeasons())
 	}
@@ -143,6 +144,7 @@ func (s *Server) change(ctx context.Context, host Host, req *pluginv1.RequestAct
 	message := ""
 	switch req.GetKind() {
 	case pluginv1.RequestActionKind_REQUEST_ACTION_KIND_APPROVE:
+		data.reroute(req.GetRules())
 		message = "Approved."
 	case pluginv1.RequestActionKind_REQUEST_ACTION_KIND_DECLINE:
 		if req.GetPreview() {
@@ -154,7 +156,8 @@ func (s *Server) change(ctx context.Context, host Host, req *pluginv1.RequestAct
 		data.End = &ending{Kind: endCancelled}
 		message = "Cancelled."
 	case pluginv1.RequestActionKind_REQUEST_ACTION_KIND_RETRY:
-		data.again()
+		data.again(s.current(), record.GetTitle().GetMediaType())
+		data.reroute(req.GetRules())
 		message = "Trying again."
 	default:
 		return refuse("unsupported", "That action is not supported."), nil

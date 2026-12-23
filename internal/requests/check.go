@@ -3,8 +3,10 @@ package requests
 import (
 	"context"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -23,23 +25,25 @@ type Checks struct {
 // checkTimeout bounds a connection test. An administrator is waiting.
 const checkTimeout = 20 * time.Second
 
+const pickOne = "Choose one from the list."
+
 // problems say what is wrong with a server's settings, by field.
 type problems map[string]string
 
 // TestConfiguration checks one server. Before Silo saves it, everything
 // chosen has to fit as well, so a request does not have to find out.
 func (Checks) TestConfiguration(ctx context.Context, req *pluginv1.TestConfigurationRequest) (*pluginv1.TestConfigurationResponse, error) {
-	in, ok := slotByKey(req.GetEditedKey())
-	if !ok {
-		return nil, status.Error(codes.InvalidArgument, "there is no such server")
-	}
-	all, edited, err := stagedSettings(req.GetConfig(), in)
+	all, edited, err := stagedSettings(req.GetConfig(), req.GetEditedKey())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "the settings could not be read")
 	}
+	in, ok := slotOf(req.GetEditedKey(), edited)
+	if !ok {
+		return nil, status.Error(codes.InvalidArgument, "there is no such server")
+	}
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
-	if req.GetBeforeSave() && edited.URL == "" && edited.APIKey == "" {
+	if req.GetBeforeSave() && removes(in, edited, req) {
 		return checkRemoval(in, all), nil
 	}
 	if wrong := edited.checkConnection(); len(wrong) > 0 {
@@ -68,20 +72,34 @@ func failedCheck(wrong problems, options map[string]*pluginv1.ConfigOptionList) 
 }
 
 // stagedSettings reads the settings as they would be.
-func stagedSettings(entries []*pluginv1.ConfigEntry, in slot) (all settings, edited *service, err error) {
+func stagedSettings(entries []*pluginv1.ConfigEntry, key string) (all settings, edited *service, err error) {
 	// Another server's unreadable entry is not this one's problem.
 	all, _ = readSettings(entries)
 	edited = &service{}
 	for _, entry := range entries {
-		if entry.GetKey() == in.key {
+		if entry.GetKey() == key {
 			edited, err = decodeService(entry.GetValue().AsMap())
 		}
 	}
 	return all, edited, err
 }
 
-// checkRemoval keeps 4K from being left on its own.
+// removes reports whether an administrator is removing the server. A main one
+// is emptied for that; one in a list is deleted, and arrives without any field.
+func removes(in slot, edited *service, req *pluginv1.TestConfigurationRequest) bool {
+	if in.isMain() {
+		return edited.URL == "" && edited.APIKey == ""
+	}
+	return !slices.ContainsFunc(req.GetConfig(), func(entry *pluginv1.ConfigEntry) bool {
+		return entry.GetKey() == in.key && len(entry.GetValue().GetFields()) > 0
+	})
+}
+
+// checkRemoval keeps the main 4K server from being left on its own.
 func checkRemoval(in slot, all settings) *pluginv1.TestConfigurationResponse {
+	if !in.isMain() {
+		return &pluginv1.TestConfigurationResponse{Ok: true}
+	}
 	if other := slotFor(in.mediaType, uhd); in.version == standard && all[other.key] != nil {
 		return &pluginv1.TestConfigurationResponse{Message: "Remove " + other.name + " first."}
 	}
@@ -101,20 +119,38 @@ func (s *service) checkConnection() problems {
 
 // checkOthers compares a server with the others of its kind.
 func checkOthers(in slot, edited *service, all settings) problems {
-	for _, other := range slots {
-		if other.kind != in.kind || other.key == in.key {
-			continue
+	wrong := problems{}
+	if main := slotFor(in.mediaType, standard); in.isMain() && in.version == uhd && !all[main.key].complete() {
+		return problems{"url": "Set up " + main.name + " first."}
+	}
+	if !in.isMain() {
+		if edited.Name == "" {
+			wrong["name"] = "Enter a name."
 		}
-		saved := all[other.key]
-		if in.version == uhd && !saved.complete() {
-			return problems{"url": "Set up " + other.name + " first."}
-		}
-		// One server holds a title once, so it cannot have it in two versions.
-		if saved != nil && saved.address() == edited.address() {
-			return problems{"url": "Already used for " + other.name + ". Standard and 4K need separate servers."}
+		if edited.Version != standard && edited.Version != uhd {
+			wrong["version"] = pickOne
 		}
 	}
-	return nil
+	for _, key := range slices.Sorted(maps.Keys(all)) {
+		other, ok := slotOf(key, all[key])
+		if !ok || other.kind != in.kind || other.key == in.key {
+			continue
+		}
+		if !in.isMain() && strings.EqualFold(other.name, edited.Name) {
+			wrong["name"] = "Another server has this name."
+		}
+		if all[key].address() != edited.address() {
+			continue
+		}
+		wrong["url"] = "Already used for " + other.quoted() + "."
+		if other.version != in.version {
+			// One server holds a title once, so it cannot have it in two versions.
+			wrong["url"] += " Standard and 4K need separate servers."
+		} else {
+			wrong["url"] += " A rule can choose another folder or quality profile on it."
+		}
+	}
+	return wrong
 }
 
 // pick is a selectable value. problem says why it does not suit.
@@ -229,23 +265,33 @@ func texts(ids []int) []string {
 	return out
 }
 
+const lostTags = "Clear the tags that no longer exist."
+
+// unsuitable says why a value cannot be chosen, or returns "".
+func unsuitable(version, value string, from []pick, missing string) string {
+	i := slices.IndexFunc(from, func(p pick) bool { return p.value == value })
+	switch {
+	case i < 0:
+		return missing
+	case from[i].problem != "" && version == uhd:
+		return "This profile " + from[i].problem + ". Choose one that allows 2160p."
+	case from[i].problem != "":
+		return "This profile " + from[i].problem + ". Choose one without 2160p, or people without 4K access could get 4K."
+	}
+	return ""
+}
+
 // checkChoices compares the settings with what the server offers.
 func (s *service) checkChoices(in slot, found *choices) problems {
 	wrong := problems{}
 	require := func(field, value string, from []pick, missing string) {
-		i := slices.IndexFunc(from, func(p pick) bool { return p.value == value })
-		switch {
-		case i < 0:
-			wrong[field] = missing
-		case from[i].problem != "" && in.version == uhd:
-			wrong[field] = "This profile " + from[i].problem + ". Choose one that allows 2160p."
-		case from[i].problem != "":
-			wrong[field] = "This profile " + from[i].problem + ". Choose one without 2160p, or people without 4K access could get 4K."
+		if problem := unsuitable(in.version, value, from, missing); problem != "" {
+			wrong[field] = problem
 		}
 	}
 	known := func(field string, ids []int) {
 		if slices.ContainsFunc(texts(ids), func(id string) bool { return !has(found.tags, id) }) {
-			wrong[field] = "Clear the tags that no longer exist."
+			wrong[field] = lostTags
 		}
 	}
 	require("root_folder", s.RootFolder, found.folders, "Choose a root folder.")
@@ -260,7 +306,6 @@ func (s *service) checkChoices(in slot, found *choices) problems {
 		}
 		known("anime_tags", s.AnimeTags)
 	}
-	const pickOne = "Choose one from the list."
 	if in.kind == "radarr" {
 		if !slices.Contains(minimumAvailabilities, s.MinimumAvailability) {
 			wrong["minimum_availability"] = pickOne

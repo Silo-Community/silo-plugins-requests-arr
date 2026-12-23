@@ -134,8 +134,8 @@ func TestAPIKeysAreMarkedSecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(m.GetGlobalConfigSchema()) != 4 {
-		t.Fatalf("%d settings, want 4", len(m.GetGlobalConfigSchema()))
+	if len(m.GetGlobalConfigSchema()) != 6 {
+		t.Fatalf("%d settings, want 6", len(m.GetGlobalConfigSchema()))
 	}
 	for _, schema := range m.GetGlobalConfigSchema() {
 		var parsed struct {
@@ -150,7 +150,11 @@ func TestAPIKeysAreMarkedSecret(t *testing.T) {
 		if !schema.GetCheckBeforeSave() || !slices.Equal(schema.GetDestinationFields(), []string{"url"}) {
 			t.Errorf("%s is saved without its checks", schema.GetKey())
 		}
-		if err := config.ValidateManifestGlobalValue(m, schema.GetKey(), map[string]any{}); err != nil {
+		key := schema.GetKey()
+		if schema.GetRepeatable() {
+			key = config.EntryKey(key, "a1")
+		}
+		if err := config.ValidateManifestGlobalValue(m, key, map[string]any{}); err != nil {
 			t.Errorf("%s cannot be emptied: %v", schema.GetKey(), err)
 		}
 	}

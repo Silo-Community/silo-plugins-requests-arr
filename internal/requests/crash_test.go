@@ -48,7 +48,7 @@ func (w *world) arm(points int) *fuse {
 		return f.burn()
 	}
 	w.host.before, w.host.after = step, step
-	for _, s := range []*arrtest.Service{&w.radarr.Service, &w.radarr4.Service, &w.sonarr.Service, &w.sonarr4.Service} {
+	for _, s := range w.services() {
 		s.Intercept(func(rw http.ResponseWriter, r *http.Request) bool {
 			if isDead() || r.Method != http.MethodGet && step() != nil {
 				return down(rw, r)
@@ -90,6 +90,12 @@ func TestCrashAtEveryPoint(t *testing.T) {
 			return w.request(alice, arcane, nil, 1, 2, 3)
 		}},
 		"whole series that is there": {existing, func(w *world) string { return w.request(alice, arcane, nil) }},
+		"movie a rule sends elsewhere": {func(w *world) { w.addRadarr("kids", standard) }, func(w *world) string {
+			return w.requestBy(alice, dune, []string{standard, uhd}, toServer(standard, "more_radarr/kids"))
+		}},
+		"seasons a rule sends elsewhere": {func(w *world) { w.addSonarr("anime", standard) }, func(w *world) string {
+			return w.requestBy(alice, arcane, []string{standard}, toServer(standard, "more_sonarr/anime"))
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			run := func(points int) (writes, searches []string, label string, crashed bool) {
@@ -103,7 +109,7 @@ func TestCrashAtEveryPoint(t *testing.T) {
 				f.dead(false)
 				w.restart()
 				w.pass(time.Hour)
-				for _, s := range []*arrtest.Service{&w.radarr.Service, &w.radarr4.Service, &w.sonarr.Service, &w.sonarr4.Service} {
+				for _, s := range w.services() {
 					writes, searches = append(writes, s.Writes()...), append(searches, s.Commands()...)
 				}
 				return writes, searches, fmt.Sprint(w.record(id).Label, w.parts(id)), crashed

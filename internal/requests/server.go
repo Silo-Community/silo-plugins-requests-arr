@@ -27,13 +27,15 @@ type Host interface {
 	Notify(ctx context.Context, req *pluginv1.NotifyRequestRequest) error
 }
 
-// Server implements request_system.v1.
+// Server implements request_system.v1 and its rules.
 type Server struct {
 	pluginv1.UnimplementedRequestSystemServer
+	pluginv1.UnimplementedRequestRulesServer
 	// host returns nil until Silo has connected.
 	host     func() Host
 	now      func() time.Time
 	settings atomic.Pointer[settings]
+	names    names
 }
 
 // New returns a server without settings. Configure brings them.
@@ -69,7 +71,7 @@ func (s *Server) Describe(context.Context, *pluginv1.DescribeRequestSystemReques
 	out := &pluginv1.DescribeRequestSystemResponse{Ready: true}
 	var with4K []string
 	for _, mediaType := range []string{movie, series} {
-		if len(current.versions(mediaType)) > 0 {
+		if current.takes(mediaType) {
 			out.MediaTypes = append(out.MediaTypes, mediaType)
 		}
 		if current.offers4K(mediaType) {

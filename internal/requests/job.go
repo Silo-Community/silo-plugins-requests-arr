@@ -267,13 +267,12 @@ func (j *job) follow(ctx context.Context, o *order) error {
 		return nil
 	}
 
-	in := slotFor(j.mediaType(), o.Version)
-	kind := arr.KindLabel(in.kind)
-	found := j.settings.service(j.mediaType(), o.Version)
+	in, found, problem := j.settings.find(j.mediaType(), o.Version, o.Route)
 	if found == nil {
-		j.block(wanted, "This request is waiting on server setup. Ask an administrator for help.", "No "+in.name+" server is set up.")
+		j.block(wanted, "This request is waiting on server setup. Ask an administrator for help.", problem)
 		return nil
 	}
+	kind := arr.KindLabel(in.kind)
 	// The IDs in the note belong to the server the order went to. Another one
 	// is asked without them, and the note stays until it has the title.
 	note, fresh := &o.Note, arr.OrderNote{}
@@ -293,7 +292,11 @@ func (j *job) follow(ctx context.Context, o *order) error {
 		j.due = before // each look says anew when the next one is
 		report, write, err := client.Plan(ctx, request, note)
 		if blocked, ok := errors.AsType[*arr.BlockedError](err); ok {
-			j.block(wanted, blocked.Reason, blocked.Detail)
+			detail := blocked.Error()
+			if !in.isMain() {
+				detail = in.quoted() + ": " + detail
+			}
+			j.block(wanted, blocked.Reason, detail)
 			return nil
 		}
 		if err != nil {
@@ -311,7 +314,7 @@ func (j *job) follow(ctx context.Context, o *order) error {
 		}
 		if moved && write != nil && write.Name == arr.WriteAdd {
 			// Not a deletion, and the other server may still deliver it.
-			j.block(wanted, "Server settings changed. An administrator needs to check this request.", "The "+in.name+" server changed and does not have this title.")
+			j.block(wanted, "Server settings changed. An administrator needs to check this request.", "The "+in.quoted()+" server changed and does not have this title.")
 			return nil
 		}
 		if moved {
@@ -327,6 +330,9 @@ func (j *job) follow(ctx context.Context, o *order) error {
 			return nil
 		}
 
+		if write.Name == arr.WriteAdd {
+			o.Server = "" // nothing of it is there
+		}
 		server := o.Server
 		if err := j.clear(ctx, o, write, found.address()); err != nil {
 			return err
@@ -334,7 +340,7 @@ func (j *job) follow(ctx context.Context, o *order) error {
 		j.due = before // send says when, if it fails
 		if err := j.send(ctx, o, write, wanted, kind); err != nil {
 			if o.Note.Sent == "" && o.Note.EntryID == 0 {
-				o.Server = server // nothing of it is there
+				o.Server = server
 			}
 			return nil //nolint:nilerr // send has said when to look again
 		}
