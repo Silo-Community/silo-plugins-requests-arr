@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -530,9 +531,16 @@ func TestLongMenusKeepWhatWasChosen(t *testing.T) {
 func TestDescribeRules(t *testing.T) {
 	w := newWorld(t)
 	w.addRadarr("kids", standard)
-	asked := false
+	kids := w.more[len(w.more)-1]
+	var asked []string
 	for _, s := range w.services() {
-		s.Intercept(func(http.ResponseWriter, *http.Request) bool { asked = true; return false })
+		s.Intercept(func(_ http.ResponseWriter, r *http.Request) bool {
+			if s != kids {
+				t.Error("describing rules contacted a server they change nothing on")
+			}
+			asked = append(asked, r.URL.Path)
+			return false
+		})
 	}
 	describe := func(rules ...*pluginv1.RequestRule) (texts, outcomes []string) {
 		t.Helper()
@@ -557,14 +565,14 @@ func TestDescribeRules(t *testing.T) {
 		ruleOf("Old", "standard_server", "more_radarr/old", "4k_server", "radarr_4k"),
 		ruleOf("Empty"))
 	if want := []string{
-		"Standard: Kids box, folder /kids, different quality profile, different tags, minimum availability in cinemas|",
+		"Standard: Kids box, folder /kids, quality profile HD-1080p, tag silo, minimum availability in cinemas|",
 		"4K: no copy|",
 		"4K: 4K Radarr|The rule “Old” sends Standard to a server that was removed.",
 		"|This rule sets nothing.",
 	}; !slices.Equal(texts, want) {
 		t.Errorf("rules = %q", texts)
 	}
-	if want := []string{"Standard: Kids box, folder /kids, different quality profile, different tags, minimum availability in cinemas <id-Kids", "4K: no copy <id-No 4K"}; !slices.Equal(outcomes, want) {
+	if want := []string{"Standard: Kids box, folder /kids, quality profile HD-1080p, tag silo, minimum availability in cinemas <id-Kids", "4K: no copy <id-No 4K"}; !slices.Equal(outcomes, want) {
 		t.Errorf("outcomes = %q", outcomes)
 	}
 	if _, outcomes = describe(); !slices.Equal(outcomes, []string{"Standard: Radarr <", "4K: 4K Radarr <"}) {
@@ -574,8 +582,55 @@ func TestDescribeRules(t *testing.T) {
 	if _, outcomes = describe(); len(outcomes) != 1 || !strings.HasPrefix(outcomes[0], "Standard: Cannot be requested") {
 		t.Errorf("outcomes without a main server = %q", outcomes)
 	}
-	if asked {
-		t.Error("describing rules contacted a server")
+	if want := []string{"/api/v3/qualityprofile", "/api/v3/tag"}; !slices.Equal(asked, want) {
+		t.Errorf("asked for %v", asked)
+	}
+}
+
+// Names are extra: the list of rules does not wait long for a server, keeps the
+// names it had, and does without those it never got.
+func TestDescribeRulesWithoutNames(t *testing.T) {
+	w := newWorld(t)
+	var asked atomic.Int32
+	var answers atomic.Bool
+	w.radarr.Intercept(func(rw http.ResponseWriter, r *http.Request) bool {
+		asked.Add(1)
+		if answers.Load() {
+			return false
+		}
+		<-r.Context().Done()
+		return true
+	})
+	summary := func(tag string) string {
+		t.Helper()
+		resp, err := w.plugin.DescribeRules(t.Context(), &pluginv1.DescribeRequestRulesRequest{MediaType: movie, Rules: []*pluginv1.RequestRule{
+			ruleOf("One", "standard_server", "radarr", "standard_profile.radarr", "1", "standard_tags.radarr", anys(tag)),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.GetRules()[0].GetSummary()
+	}
+	const unnamed = "Standard: Radarr, different quality profile, different tags"
+	began := time.Now()
+	if got := summary("7"); got != unnamed || time.Since(began) > 2*namesTimeout {
+		t.Errorf("a server that hangs: %q after %v", got, time.Since(began))
+	}
+	if got := summary("7"); got != unnamed || asked.Load() != 1 {
+		t.Errorf("right after: %q, asked %d times", got, asked.Load())
+	}
+	answers.Store(true)
+	w.clock.add(namesRetry)
+	if got := summary("7"); got != "Standard: Radarr, quality profile HD-1080p, tag silo" {
+		t.Errorf("a server that is back: %q", got)
+	}
+	if got := summary("8"); got != "Standard: Radarr, quality profile HD-1080p, different tags" {
+		t.Errorf("a tag the server does not have: %q", got)
+	}
+	answers.Store(false)
+	w.clock.add(namesFresh)
+	if got := summary("7"); got != "Standard: Radarr, quality profile HD-1080p, tag silo" {
+		t.Errorf("a server that is down again: %q", got)
 	}
 }
 

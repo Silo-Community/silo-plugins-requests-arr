@@ -185,12 +185,14 @@ func fieldOptions(from []pick, known bool, chosen ...string) []*pluginv1.Request
 	return out
 }
 
-// DescribeRules says what rules do, by the settings alone.
-func (s *Server) DescribeRules(_ context.Context, req *pluginv1.DescribeRequestRulesRequest) (*pluginv1.DescribeRequestRulesResponse, error) {
+// DescribeRules says what rules do, by the settings. Servers are only asked for
+// the names of what a rule changes on them.
+func (s *Server) DescribeRules(ctx context.Context, req *pluginv1.DescribeRequestRulesRequest) (*pluginv1.DescribeRequestRulesResponse, error) {
 	mediaType, current := req.GetMediaType(), s.current()
 	if mediaType != movie && mediaType != series {
 		return nil, status.Error(codes.InvalidArgument, "rules are for movies and series")
 	}
+	known := s.names.read(ctx, s.now(), current.renamed(mediaType, req.GetRules()))
 	out := &pluginv1.DescribeRequestRulesResponse{}
 	for _, rule := range req.GetRules() {
 		var does, wrong []string
@@ -199,7 +201,7 @@ func (s *Server) DescribeRules(_ context.Context, req *pluginv1.DescribeRequestR
 			if to == nil {
 				continue
 			}
-			text, problem := current.describe(mediaType, version, to)
+			text, problem := current.describe(mediaType, version, to, known)
 			if problem != "" {
 				wrong = append(wrong, problem)
 				continue
@@ -222,14 +224,32 @@ func (s *Server) DescribeRules(_ context.Context, req *pluginv1.DescribeRequestR
 	}
 	for _, version := range shown {
 		rule, to := decide(version, req.GetRules())
-		text, problem := current.describe(mediaType, version, to)
+		text, problem := current.describe(mediaType, version, to, known)
 		out.Outcomes = append(out.Outcomes, &pluginv1.RequestRuleOutcome{Label: versionName(version), Detail: clipText(cmp.Or(problem, text)), RuleId: rule.GetId()})
 	}
 	return out, nil
 }
 
-// describe puts a route into words: "Anime, folder /anime, own tags".
-func (s settings) describe(mediaType, version string, to *route) (text, problem string) {
+// renamed are the servers, by address, on which these rules change something
+// known by number.
+func (s settings) renamed(mediaType string, rules []*pluginv1.RequestRule) map[string]*service {
+	out := map[string]*service{}
+	for _, rule := range rules {
+		for _, version := range []string{standard, uhd} {
+			to := readRoute(version, "", rule.GetValues())
+			if to == nil || to.Profile == 0 && len(to.Tags) == 0 {
+				continue
+			}
+			if _, found, _ := s.find(mediaType, version, to); found != nil {
+				out[found.URL] = found
+			}
+		}
+	}
+	return out
+}
+
+// describe puts a route into words: "Anime, folder /anime, tag anime".
+func (s settings) describe(mediaType, version string, to *route, known map[string]serverNames) (text, problem string) {
 	if to != nil && to.Server == serverNone && version == uhd {
 		return "no copy", ""
 	}
@@ -242,10 +262,10 @@ func (s settings) describe(mediaType, version string, to *route) (text, problem 
 		words = append(words, "folder "+to.Folder)
 	}
 	if to.Profile > 0 {
-		words = append(words, "different quality profile")
+		words = append(words, known[found.URL].profile(to.Profile))
 	}
 	if len(to.Tags) > 0 {
-		words = append(words, "different tags")
+		words = append(words, known[found.URL].tagged(to.Tags))
 	}
 	for _, setting := range []struct {
 		value string

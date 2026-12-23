@@ -35,6 +35,7 @@ type Server struct {
 	host     func() Host
 	now      func() time.Time
 	settings atomic.Pointer[settings]
+	names    names
 }
 
 // New returns a server without settings. Configure brings them.
