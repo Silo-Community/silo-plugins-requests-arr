@@ -1053,7 +1053,7 @@
             "key": "quality_profile_id",
             "label": "Quality profile",
             "control": "ADMIN_FORM_CONTROL_SELECT",
-            "description": "For Standard, it must not allow 2160p, or people without 4K access could get 4K. For 4K, it must.",
+            "description": "For Standard, choose a profile that does not allow 2160p, or people without 4K access could get 4K. For 4K, choose one that allows 2160p.",
             "dynamic_options": true
           },
           {
@@ -1223,7 +1223,7 @@
             "key": "quality_profile_id",
             "label": "Quality profile",
             "control": "ADMIN_FORM_CONTROL_SELECT",
-            "description": "For Standard, it must not allow 2160p, or people without 4K access could get 4K. For 4K, it must.",
+            "description": "For Standard, choose a profile that does not allow 2160p, or people without 4K access could get 4K. For 4K, choose one that allows 2160p.",
             "dynamic_options": true
           },
           {

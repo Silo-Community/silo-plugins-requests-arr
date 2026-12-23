@@ -197,7 +197,7 @@ func TestARuleWithout4K(t *testing.T) {
 	w.pass(time.Hour)
 	w.adds("radarr:1")
 	w.shows(id, attention, "Needs attention")
-	w.told("approvers failed: “Dune” (2021) needs attention: The rule “Cartoons” makes no 4K copy of this title.")
+	w.told("approvers failed: “Dune” (2021) needs attention: The rule “Cartoons” does not allow a 4K copy of this title.")
 }
 
 func TestAVersionWithoutAMainServer(t *testing.T) {
@@ -228,7 +228,7 @@ func TestARuleThatCannotBeFollowed(t *testing.T) {
 	}{
 		"removed":       {"more_radarr/old", "The rule “Elsewhere” sends Standard to a server that was removed."},
 		"other version": {"more_radarr/films", "The rule “Elsewhere” sends Standard to “Films box”, which is a 4K server."},
-		"other type":    {"more_sonarr/anime", "The rule “Elsewhere” sends this title to a server that does not take it."},
+		"other type":    {"more_sonarr/anime", "The rule “Elsewhere” sends this title to a server for a different media type."},
 		"not complete":  {"more_radarr/half", "The rule “Elsewhere” sends Standard to a server that was removed."},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -488,8 +488,8 @@ func TestTheRuleFormRefusesWhatWouldNotWork(t *testing.T) {
 		values      []any
 		field, want string
 	}{
-		"nothing":              {nil, "standard_server", "Choose what this rule changes."},
-		"only later":           {[]any{"standard_server", serverLater, "4k_server", serverLater}, "standard_server", "Choose what this rule changes."},
+		"nothing":              {nil, "standard_server", "Choose what this rule sets."},
+		"only later":           {[]any{"standard_server", serverLater, "4k_server", serverLater}, "standard_server", "Choose what this rule sets."},
 		"removed":              {[]any{"standard_server", "more_radarr/old"}, "standard_server", "This server was removed or is for another version. Choose another."},
 		"other version":        {[]any{"standard_server", "more_radarr/films"}, "standard_server", "This server was removed or is for another version. Choose another."},
 		"no Standard copy":     {[]any{"standard_server", serverNone}, "standard_server", "This server was removed or is for another version. Choose another."},
@@ -529,7 +529,7 @@ func TestLongMenusKeepWhatWasChosen(t *testing.T) {
 		tags = append(tags, pick{value: fmt.Sprint(i), label: fmt.Sprint("tag ", i)})
 	}
 	got := fieldOptions(tags, true, "390", "999")
-	if len(got) >= requestsystem.MaxOptions || got[0].GetLabel() != "999 (no longer there)" || got[1].GetValue() != "390" {
+	if len(got) >= requestsystem.MaxOptions || got[0].GetLabel() != "999 (no longer available)" || got[1].GetValue() != "390" {
 		t.Errorf("%d options, the first %v", len(got), got[:2])
 	}
 }
@@ -564,14 +564,14 @@ func TestDescribeRules(t *testing.T) {
 		ruleOf("Old", "standard_server", "more_radarr/old", "4k_server", "radarr_4k"),
 		ruleOf("Empty"))
 	if want := []string{
-		"Standard: Kids box, folder /kids, another quality profile, other tags, minimum availability in cinemas|",
+		"Standard: Kids box, folder /kids, different quality profile, different tags, minimum availability in cinemas|",
 		"4K: no copy|",
 		"4K: 4K Radarr|The rule “Old” sends Standard to a server that was removed.",
-		"|This rule changes nothing.",
+		"|This rule sets nothing.",
 	}; !slices.Equal(texts, want) {
 		t.Errorf("rules = %q", texts)
 	}
-	if want := []string{"Standard: Kids box, folder /kids, another quality profile, other tags, minimum availability in cinemas <id-Kids", "4K: no copy <id-No 4K"}; !slices.Equal(outcomes, want) {
+	if want := []string{"Standard: Kids box, folder /kids, different quality profile, different tags, minimum availability in cinemas <id-Kids", "4K: no copy <id-No 4K"}; !slices.Equal(outcomes, want) {
 		t.Errorf("outcomes = %q", outcomes)
 	}
 	if _, outcomes = describe(); !slices.Equal(outcomes, []string{"Standard: Radarr <", "4K: 4K Radarr <"}) {

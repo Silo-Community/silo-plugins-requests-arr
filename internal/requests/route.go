@@ -132,7 +132,7 @@ func (s settings) find(mediaType, version string, to *route) (in slot, found *se
 	}
 	rule := "The rule “" + to.Rule + "”"
 	if to.Server == serverNone {
-		return slotFor(mediaType, version), nil, rule + " makes no " + versionName(version) + " copy of this title."
+		return slotFor(mediaType, version), nil, rule + " does not allow a " + versionName(version) + " copy of this title."
 	}
 	found = s[to.Server]
 	if !found.complete() {
@@ -141,7 +141,7 @@ func (s settings) find(mediaType, version string, to *route) (in slot, found *se
 	in, ok := slotOf(to.Server, found)
 	switch {
 	case !ok || in.mediaType != mediaType:
-		return in, nil, rule + " sends this title to a server that does not take it."
+		return in, nil, rule + " sends this title to a server for a different media type."
 	case in.version != version:
 		return in, nil, rule + " sends " + versionName(version) + " to " + in.quoted() + ", which is a " + versionName(in.version) + " server."
 	}

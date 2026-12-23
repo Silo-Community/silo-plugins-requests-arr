@@ -46,7 +46,7 @@ func (s *Server) RuleForm(ctx context.Context, req *pluginv1.RequestRuleFormRequ
 		decides = decides || form.decides
 	}
 	if req.GetBeforeSave() && !decides {
-		out.FieldErrors[serverField(standard)] = "Choose what this rule changes."
+		out.FieldErrors[serverField(standard)] = "Choose what this rule sets."
 	}
 	return out, nil
 }
@@ -67,7 +67,7 @@ func (f *ruleFields) fill(ctx context.Context, current settings, chosen *route) 
 		Options: []*pluginv1.RequestFieldOption{{Value: serverLater, Label: "Leave to later rules"}},
 	}
 	if f.version == uhd {
-		server.Help = "The first matching rule that chooses here decides."
+		server.Help = "The first matching rule that sets a 4K server or “No 4K copy” decides."
 		server.Options = append(server.Options, &pluginv1.RequestFieldOption{Value: serverNone, Label: "No 4K copy"})
 	}
 	for _, in := range current.servers(f.mediaType, f.version) {
@@ -163,7 +163,7 @@ func fieldOptions(from []pick, known bool, chosen ...string) []*pluginv1.Request
 		if !has(from, value) {
 			label := value
 			if known {
-				label += " (no longer there)"
+				label += " (no longer available)"
 			}
 			add(pick{value: value, label: label})
 		}
@@ -207,7 +207,7 @@ func (s *Server) DescribeRules(_ context.Context, req *pluginv1.DescribeRequestR
 			does = append(does, versionName(version)+": "+text)
 		}
 		if len(does)+len(wrong) == 0 {
-			wrong = []string{"This rule changes nothing."}
+			wrong = []string{"This rule sets nothing."}
 		}
 		out.Rules = append(out.Rules, &pluginv1.RequestRuleSummary{Summary: clipText(strings.Join(does, ". ")), Problem: clipText(strings.Join(wrong, " "))})
 	}
@@ -242,10 +242,10 @@ func (s settings) describe(mediaType, version string, to *route) (text, problem 
 		words = append(words, "folder "+to.Folder)
 	}
 	if to.Profile > 0 {
-		words = append(words, "another quality profile")
+		words = append(words, "different quality profile")
 	}
 	if len(to.Tags) > 0 {
-		words = append(words, "other tags")
+		words = append(words, "different tags")
 	}
 	for _, setting := range []struct {
 		value string

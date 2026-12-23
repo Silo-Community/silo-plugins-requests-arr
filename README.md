@@ -5,15 +5,15 @@ and Radarr. Choose how to use it in Silo under **Settings > Requests**:
 
 | Run requests with | What the plugin does | Servers |
 | --- | --- | --- |
-| [Sonarr & Radarr Requests](#run-requests-with-the-plugin) | Runs requests itself: the form, ordering, and status people see | One Standard and one 4K server each for Radarr and Sonarr, and more for [rules](#rules-and-more-servers) |
+| [Sonarr & Radarr Requests](#run-requests-with-the-plugin) | Runs requests itself: the form, ordering, and status people see | One Standard and one 4K server each for Radarr and Sonarr, plus extra servers for [rules](#rules-and-more-servers) |
 | [Silo (built in)](#fulfill-requests-for-silos-built-in-system) | Orders what Silo's built-in system approved | Multiple connections, chosen by Silo's routing rules |
 
 Updating the plugin changes nothing until you switch under **Run requests
 with**. Running requests with the plugin requires a Silo server with
-`request_system.v1`, which no released version has yet. Rules need one that
-supports them too; without them, everything goes to the main servers. An older
-Silo server cannot install or load a plugin version that includes
-`request_system.v1`.
+`request_system.v1`, which no released version has yet. Rules also require a
+Silo server that supports them; without rule support, every request goes to the
+main servers. An older Silo server cannot install or load a plugin version that
+includes `request_system.v1`.
 
 ## Run requests with the plugin
 
@@ -68,33 +68,37 @@ language, whole-series monitoring policy, and anime overrides. Turning
 
 ### Rules and more servers
 
-Rules send some titles elsewhere, such as anime to its own Sonarr or family
-movies to another folder. Silo keeps the rules on **Settings > Requests**: their
-order, what they match (genre, language, rating, who is asking, and more), and
-a way to try them on a title. For Standard and for 4K, each rule can choose:
+Rules send specific titles elsewhere, such as anime to a separate Sonarr or
+family movies to another folder. Manage rules in Silo under **Settings >
+Requests**, where you can set their order, choose what they match (genre,
+language, rating, requester, and more), and test them against a title.
+Separately for Standard and 4K, each rule can set:
 
-- **A server.** Either a main server, or one you added under **More Radarr
-  servers** or **More Sonarr servers**. Those get only what a rule sends them.
-- **Other settings on that server.** Quality profile, root folder, tags, and
-  minimum availability (movies) or series type (series). Whatever you leave
-  alone stays as set on the server, including its anime overrides.
-- **No 4K copy.** 4K is then not offered for the title. A request for both
+- **A server.** Either a main server or one added under **More Radarr servers**
+  or **More Sonarr servers**. Extra servers receive only what a rule sends them.
+- **Settings on that server.** Quality profile, root folder, tags, and minimum
+  availability (movies) or series type (series). Any setting you leave unset
+  stays as configured on the server, including its anime overrides.
+- **No 4K copy.** 4K is not offered for matching titles. A request for both
   versions gets Standard only.
 
-For each version, the first matching rule that chooses a server or no 4K copy
-decides. Otherwise, the title goes to the main server. If there is no main
-server, people can request only titles that a rule sends to a Standard server.
+For each version, the first matching rule that chooses a server or "No 4K copy"
+decides. If no rule decides, the title goes to the main server. If there is no
+main Standard server, people can request only titles that a rule sends to a
+Standard server.
 
 - The plugin saves the choice with the request. Approving a request or trying it
-  again applies the rules as they are at that moment, but only to a version that
-  has not been sent yet, whose download failed or title was removed, or whose
-  server is no longer set up. Anything else stays with the server that has it.
-- If a rule names a server that was removed or is for the other version, or a
-  quality profile that does not fit, the plugin sends nothing and notifies
+  again re-evaluates the current rules, but only for a version that has not been
+  sent yet, whose download failed, whose title was removed, or whose server is
+  no longer configured. Any other version stays on the server that already has
+  it.
+- If a rule names a server that was removed or belongs to the other version, or
+  a quality profile that does not fit, the plugin sends nothing and notifies
   approvers. It never falls back to another server.
-- Rules do not look for a title on your other servers. If a series is already in
-  one Sonarr and a rule now chooses another, new seasons go to the other one.
-- Requesters never see the names of servers or rules.
+- Rules do not check your other servers for existing titles. If a series is
+  already in one Sonarr and a rule now chooses another, new seasons go to the
+  second server.
+- Requesters never see server or rule names.
 
 ### When something is deleted
 
