@@ -1,16 +1,110 @@
-# Silo Requests: Sonarr / Radarr
+# Sonarr & Radarr Requests
 
-A Silo host plugin that fulfills Silo content requests (movies and series)
-against one or more Sonarr/Radarr instances. It implements the
-`request_router.v1` capability defined in the Silo plugin SDK, letting Silo
-route an approved request to the correct instance (HD vs. 4K, anime overrides,
-per-instance root folder / quality profile / tags) and trigger the add + search.
+A Silo plugin (`silo.requests.arr`) for movie and series requests with Sonarr
+and Radarr. Choose how to use it in Silo under **Settings > Requests**:
 
-The plugin is stateless: it stores nothing. All credentials and per-connection
-configuration (service endpoint, API key, root folder, quality profile, tags,
-default/4K/anime flags, etc.) are supplied by the Silo host on every call.
+| Run requests with | What the plugin does | Servers |
+| --- | --- | --- |
+| [Sonarr & Radarr Requests](#run-requests-with-the-plugin) | Runs requests itself: the form, ordering, and status people see | One Standard and one 4K server each for Radarr and Sonarr |
+| [Silo (built in)](#fulfill-requests-for-silos-built-in-system) | Orders what Silo's built-in system approved | Multiple connections, chosen by Silo's routing rules |
 
-## Season requests
+Updating the plugin changes nothing until you switch under **Run requests
+with**. Running requests with the plugin requires a Silo server with
+`request_system.v1`, which no released version has yet. An older Silo server
+cannot install or load a plugin version that includes `request_system.v1`.
+
+## Run requests with the plugin
+
+People can request movies, series, or specific seasons in any Silo app. The
+plugin sends requests to Radarr or Sonarr and tracks them until they arrive in
+the library. Silo controls who can request titles, request limits, 4K access,
+and which requests need approval.
+
+- **Versions.** Standard, plus 4K when a 4K server is configured. One request
+  can include both, and each version is tracked separately. If no version is
+  chosen, the request defaults to Standard.
+- **Seasons.** The form lists the seasons Silo knows and marks any already in
+  the library or requested. Leaving all seasons unselected requests the whole
+  series without specials. If Silo does not have a season list, the form asks
+  for season numbers instead. When Sonarr numbers seasons differently, the
+  plugin matches by first air date and episode count, falling back to season
+  number. If the matching season in Sonarr is not clear yet, the request waits
+  and checks again.
+- **Status.** Requests show their current state, including waiting for approval,
+  searching, downloading (with progress), not released yet, and available.
+  Season requests show each season separately.
+- **Actions.** Approve, decline with an optional reason, cancel, or try again
+  after an error. Canceling never removes a title from Radarr or Sonarr.
+- **Existing titles.** The plugin reuses titles already in Radarr or Sonarr. If
+  files are missing, it turns on monitoring and searches. It never changes a
+  title's quality profile.
+
+### Set it up
+
+1. Install or update the plugin.
+2. Open **Settings > Requests** and choose Sonarr & Radarr Requests under **Run
+   requests with**.
+3. On the same page, open **Radarr** or **Sonarr** under **Plugin settings**.
+   Enter the address and API key, then select **Check connection**. Choose a
+   quality profile and root folder, then save. Connections added for Silo's
+   built-in system are separate and not used here.
+4. To offer 4K, add a separate 4K Radarr or 4K Sonarr server. Each server can
+   hold a title only once, so one cannot serve both versions.
+
+If you change a server's address, you must enter its API key again.
+
+A Standard quality profile must not allow 2160p, so people without 4K access
+cannot receive 4K versions. A 4K profile must allow 2160p. The plugin checks
+this when you save and again before ordering. If a profile no longer matches,
+the request notifies approvers and resumes automatically once the profile is
+fixed.
+
+Each server has the same options as a built-in system connection: tags, search
+right away, minimum availability, series type, season folders, metadata
+language, whole-series monitoring policy, and anime overrides. Turning
+**Monitor movies** off adds movies unmonitored without searching.
+
+### When something is deleted
+
+| What happened | Request status | What the plugin does |
+| --- | --- | --- |
+| The file was deleted | Removed. Can be requested again | A new request monitors the title and searches |
+| The title was deleted from Radarr or Sonarr before it arrived | Removed before arrival | Stops. Approvers can try again |
+| Both the file and the title were deleted | Removed. Can be requested again | A new request adds the title again |
+| The title was deleted, but the file was kept | Still available | Nothing |
+| The Standard file is gone, but a 4K file is in the library | Only in 4K. Standard can be requested again | Nothing until someone requests it |
+| Only the 4K version or one season was deleted | Only that part changes | Same as above, for that part |
+| Radarr or Sonarr is not responding | No change | Waits and checks again |
+
+The plugin never re-requests deleted titles on its own. If a server address in
+settings is changed to a different server that does not have the title, the
+request notifies approvers and sends nothing.
+
+If monitoring for a requested season is turned off in Sonarr, the plugin turns
+it back on once, in case another change undid it. If it is turned off again, the
+plugin leaves it off, and an administrator can try again.
+
+### What it does not do yet
+
+- It does not take over requests made with Silo's built-in system or another
+  plugin.
+- It supports one Standard and one 4K server each for Radarr and Sonarr. Beyond
+  per-server anime overrides, it has no routing rules by genre, language, or
+  user.
+
+## Fulfill requests for Silo's built-in system
+
+In this mode, the plugin fulfills Silo movie and series requests against one or
+more Sonarr or Radarr instances. It implements the `request_router.v1`
+capability from the Silo plugin SDK, letting Silo route an approved request to
+the right instance (HD vs. 4K, anime overrides, and per-instance root folder,
+quality profile, and tags) and trigger the add and search.
+
+This mode is stateless and stores nothing. Silo supplies all credentials and
+per-connection configuration (service endpoint, API key, root folder, quality
+profile, tags, default/4K/anime flags, etc.) on every call.
+
+### Season requests
 
 The plugin declares `supports_seasons`, so Silo can send it a series request
 that names seasons, including a request for the seasons a series in the
@@ -47,7 +141,7 @@ the third. People still request seasons in Silo.
 The connection's Monitor policy applies only to whole-series requests. Radarr
 ignores seasons.
 
-## Download progress
+### Download progress
 
 The plugin declares `reports_download_progress` and reports how far a
 request's downloads are while they sit in the Sonarr or Radarr queue: a phase
@@ -64,7 +158,7 @@ settings.
 - While any of a request's downloads has failed, no progress is reported for
   it.
 
-## Failed downloads
+### Failed downloads
 
 When Sonarr or Radarr reports one of a request's downloads as failed, the
 plugin reads the service's Redownload Failed setting (Settings > Download
@@ -83,7 +177,7 @@ The setting is read only while a request has a failed download, so other
 status checks cost no extra call. A season request only considers failures
 for the selected seasons and episodes.
 
-## Metadata language (Sonarr v5)
+### Metadata language (Sonarr v5)
 
 Sonarr v5 keeps a metadata language for each series and fetches its titles
 and descriptions in that language. A Sonarr connection's Metadata language

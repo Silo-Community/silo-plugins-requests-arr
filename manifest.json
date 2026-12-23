@@ -5,9 +5,9 @@
   "silo_api_version": "v1",
   "presentation": {
     "display_name": "Sonarr & Radarr Requests",
-    "summary": "Route movie and series requests to one or more Sonarr and Radarr instances.",
-    "description_markdown": "Fulfills approved Silo requests directly through Sonarr and Radarr. Multiple connections can cover HD and 4K libraries, different root folders and quality profiles, tags, search behavior, and dedicated anime overrides.",
-    "setup_markdown": "Install the plugin, then add Sonarr and Radarr connections in Silo with each service URL and API key. Configure the root folder, quality profile, tags, default and 4K roles, and any anime overrides for each connection. The plugin is stateless; Silo supplies credentials for every request.",
+    "summary": "Run or fulfill movie and series requests with Sonarr and Radarr.",
+    "description_markdown": "Use the plugin to run requests itself: people can request movies, series, or specific seasons in Standard or 4K, and the plugin tracks each request until it arrives in the library. Silo controls who can request what and whose requests need approval.\n\nOr use it only to fulfill requests approved by Silo's built-in system, with multiple Sonarr and Radarr connections and Silo's routing rules.",
+    "setup_markdown": "To run requests with the plugin, open **Settings > Requests** and choose Sonarr & Radarr Requests under **Run requests with**. Then add Radarr, Sonarr, or both under **Plugin settings**. To offer 4K, add a separate 4K Radarr or 4K Sonarr server.\n\nTo keep Silo's built-in request system, leave **Run requests with** unchanged and add your Sonarr and Radarr connections under **Servers** on the same page.",
     "homepage_url": "https://github.com/Silo-Community/silo-plugins-requests-arr",
     "source_url": "https://github.com/Silo-Community/silo-plugins-requests-arr",
     "support_url": "https://github.com/Silo-Community/silo-plugins-requests-arr/issues",
@@ -335,7 +335,674 @@
           }
         }
       ]
+    },
+    {
+      "type": "request_system.v1",
+      "id": "requests",
+      "display_name": "Sonarr & Radarr Requests",
+      "description": "Runs requests with Sonarr and Radarr: form, ordering, and status.",
+      "request_system": {
+        "revision": 1
+      }
     }
   ],
-  "global_config_schema": []
+  "global_config_schema": [
+    {
+      "key": "radarr",
+      "title": "Radarr",
+      "description": "Movies in the Standard version.",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"writeOnly\":true},\"root_folder\":{\"type\":\"string\"},\"quality_profile_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"search_on_add\":{\"type\":\"boolean\"},\"monitor_movies\":{\"type\":\"boolean\"},\"minimum_availability\":{\"type\":\"string\"},\"anime_enabled\":{\"type\":\"boolean\"},\"anime_root_folder\":{\"type\":\"string\"},\"anime_quality_profile_id\":{\"type\":\"integer\"},\"anime_tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"additionalProperties\":false}",
+      "admin_form": {
+        "fields": [
+          {
+            "key": "url",
+            "label": "Address",
+            "control": "ADMIN_FORM_CONTROL_TEXT",
+            "placeholder": "http://radarr:7878"
+          },
+          {
+            "key": "api_key",
+            "label": "API key",
+            "control": "ADMIN_FORM_CONTROL_PASSWORD",
+            "description": "In Radarr: Settings > General > Security.",
+            "secret": true
+          },
+          {
+            "key": "quality_profile_id",
+            "label": "Quality profile",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "description": "Must not allow 2160p, or people without 4K access could get 4K.",
+            "dynamic_options": true
+          },
+          {
+            "key": "root_folder",
+            "label": "Root folder",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "dynamic_options": true
+          },
+          {
+            "key": "tags",
+            "label": "Tags",
+            "control": "ADMIN_FORM_CONTROL_MULTI_SELECT",
+            "dynamic_options": true
+          },
+          {
+            "key": "monitor_movies",
+            "label": "Monitor movies",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "description": "When off, movies are added unmonitored and will not be searched until you start a search in Radarr.",
+            "default_value": true
+          },
+          {
+            "key": "search_on_add",
+            "label": "Search right away",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "description": "When off, Radarr waits for new releases to appear.",
+            "default_value": true
+          },
+          {
+            "key": "minimum_availability",
+            "label": "Minimum availability",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "options": [
+              {
+                "value": "announced",
+                "label": "Announced"
+              },
+              {
+                "value": "inCinemas",
+                "label": "In cinemas"
+              },
+              {
+                "value": "released",
+                "label": "Released"
+              }
+            ],
+            "default_value": "released"
+          },
+          {
+            "key": "anime_enabled",
+            "label": "Different settings for anime",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": false
+          },
+          {
+            "key": "anime_root_folder",
+            "label": "Anime root folder",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "dynamic_options": true,
+            "options": [
+              {
+                "value": "",
+                "label": "Same as above"
+              }
+            ],
+            "show_when": [
+              {
+                "field": "anime_enabled",
+                "equals": [
+                  "true"
+                ]
+              }
+            ]
+          },
+          {
+            "key": "anime_quality_profile_id",
+            "label": "Anime quality profile",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "dynamic_options": true,
+            "options": [
+              {
+                "value": "0",
+                "label": "Same as above"
+              }
+            ],
+            "default_value": 0,
+            "show_when": [
+              {
+                "field": "anime_enabled",
+                "equals": [
+                  "true"
+                ]
+              }
+            ]
+          },
+          {
+            "key": "anime_tags",
+            "label": "Anime tags",
+            "control": "ADMIN_FORM_CONTROL_MULTI_SELECT",
+            "dynamic_options": true,
+            "show_when": [
+              {
+                "field": "anime_enabled",
+                "equals": [
+                  "true"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "check_before_save": true,
+      "destination_fields": [
+        "url"
+      ]
+    },
+    {
+      "key": "radarr_4k",
+      "title": "4K Radarr",
+      "description": "Movies in 4K. Optional. Requires Radarr.",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"writeOnly\":true},\"root_folder\":{\"type\":\"string\"},\"quality_profile_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"search_on_add\":{\"type\":\"boolean\"},\"monitor_movies\":{\"type\":\"boolean\"},\"minimum_availability\":{\"type\":\"string\"},\"anime_enabled\":{\"type\":\"boolean\"},\"anime_root_folder\":{\"type\":\"string\"},\"anime_quality_profile_id\":{\"type\":\"integer\"},\"anime_tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"additionalProperties\":false}",
+      "admin_form": {
+        "fields": [
+          {
+            "key": "url",
+            "label": "Address",
+            "control": "ADMIN_FORM_CONTROL_TEXT",
+            "placeholder": "http://radarr:7878"
+          },
+          {
+            "key": "api_key",
+            "label": "API key",
+            "control": "ADMIN_FORM_CONTROL_PASSWORD",
+            "description": "In Radarr: Settings > General > Security.",
+            "secret": true
+          },
+          {
+            "key": "quality_profile_id",
+            "label": "Quality profile",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "description": "Must allow 2160p.",
+            "dynamic_options": true
+          },
+          {
+            "key": "root_folder",
+            "label": "Root folder",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "dynamic_options": true
+          },
+          {
+            "key": "tags",
+            "label": "Tags",
+            "control": "ADMIN_FORM_CONTROL_MULTI_SELECT",
+            "dynamic_options": true
+          },
+          {
+            "key": "monitor_movies",
+            "label": "Monitor movies",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "description": "When off, movies are added unmonitored and will not be searched until you start a search in Radarr.",
+            "default_value": true
+          },
+          {
+            "key": "search_on_add",
+            "label": "Search right away",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "description": "When off, Radarr waits for new releases to appear.",
+            "default_value": true
+          },
+          {
+            "key": "minimum_availability",
+            "label": "Minimum availability",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "options": [
+              {
+                "value": "announced",
+                "label": "Announced"
+              },
+              {
+                "value": "inCinemas",
+                "label": "In cinemas"
+              },
+              {
+                "value": "released",
+                "label": "Released"
+              }
+            ],
+            "default_value": "released"
+          },
+          {
+            "key": "anime_enabled",
+            "label": "Different settings for anime",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": false
+          },
+          {
+            "key": "anime_root_folder",
+            "label": "Anime root folder",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "dynamic_options": true,
+            "options": [
+              {
+                "value": "",
+                "label": "Same as above"
+              }
+            ],
+            "show_when": [
+              {
+                "field": "anime_enabled",
+                "equals": [
+                  "true"
+                ]
+              }
+            ]
+          },
+          {
+            "key": "anime_quality_profile_id",
+            "label": "Anime quality profile",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "dynamic_options": true,
+            "options": [
+              {
+                "value": "0",
+                "label": "Same as above"
+              }
+            ],
+            "default_value": 0,
+            "show_when": [
+              {
+                "field": "anime_enabled",
+                "equals": [
+                  "true"
+                ]
+              }
+            ]
+          },
+          {
+            "key": "anime_tags",
+            "label": "Anime tags",
+            "control": "ADMIN_FORM_CONTROL_MULTI_SELECT",
+            "dynamic_options": true,
+            "show_when": [
+              {
+                "field": "anime_enabled",
+                "equals": [
+                  "true"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "check_before_save": true,
+      "destination_fields": [
+        "url"
+      ]
+    },
+    {
+      "key": "sonarr",
+      "title": "Sonarr",
+      "description": "Series in the Standard version.",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"writeOnly\":true},\"root_folder\":{\"type\":\"string\"},\"quality_profile_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"search_on_add\":{\"type\":\"boolean\"},\"monitor\":{\"type\":\"string\"},\"series_type\":{\"type\":\"string\"},\"season_folder\":{\"type\":\"boolean\"},\"metadata_language\":{\"type\":\"integer\"},\"anime_enabled\":{\"type\":\"boolean\"},\"anime_root_folder\":{\"type\":\"string\"},\"anime_quality_profile_id\":{\"type\":\"integer\"},\"anime_tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"additionalProperties\":false}",
+      "admin_form": {
+        "fields": [
+          {
+            "key": "url",
+            "label": "Address",
+            "control": "ADMIN_FORM_CONTROL_TEXT",
+            "placeholder": "http://sonarr:8989"
+          },
+          {
+            "key": "api_key",
+            "label": "API key",
+            "control": "ADMIN_FORM_CONTROL_PASSWORD",
+            "description": "In Sonarr: Settings > General > Security.",
+            "secret": true
+          },
+          {
+            "key": "quality_profile_id",
+            "label": "Quality profile",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "description": "Must not allow 2160p, or people without 4K access could get 4K.",
+            "dynamic_options": true
+          },
+          {
+            "key": "root_folder",
+            "label": "Root folder",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "dynamic_options": true
+          },
+          {
+            "key": "tags",
+            "label": "Tags",
+            "control": "ADMIN_FORM_CONTROL_MULTI_SELECT",
+            "dynamic_options": true
+          },
+          {
+            "key": "search_on_add",
+            "label": "Search right away",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "description": "When off, Sonarr waits for new releases to appear.",
+            "default_value": true
+          },
+          {
+            "key": "season_folder",
+            "label": "Use season folders",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": true
+          },
+          {
+            "key": "monitor",
+            "label": "Episodes to get for a whole series",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "description": "Requests for specific seasons only get those seasons.",
+            "options": [
+              {
+                "value": "all",
+                "label": "All episodes"
+              },
+              {
+                "value": "future",
+                "label": "Future episodes"
+              },
+              {
+                "value": "recent",
+                "label": "Recent episodes (last 90 days and future)"
+              },
+              {
+                "value": "lastSeason",
+                "label": "Last season"
+              },
+              {
+                "value": "firstSeason",
+                "label": "First season"
+              },
+              {
+                "value": "pilot",
+                "label": "Pilot episode"
+              }
+            ],
+            "default_value": "all"
+          },
+          {
+            "key": "series_type",
+            "label": "Series type",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "options": [
+              {
+                "value": "standard",
+                "label": "Standard"
+              },
+              {
+                "value": "daily",
+                "label": "Daily"
+              },
+              {
+                "value": "anime",
+                "label": "Anime"
+              }
+            ],
+            "default_value": "standard"
+          },
+          {
+            "key": "metadata_language",
+            "label": "Metadata language",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "dynamic_options": true,
+            "options": [
+              {
+                "value": "0",
+                "label": "Sonarr default"
+              }
+            ],
+            "default_value": 0
+          },
+          {
+            "key": "anime_enabled",
+            "label": "Different settings for anime",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": false
+          },
+          {
+            "key": "anime_root_folder",
+            "label": "Anime root folder",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "dynamic_options": true,
+            "options": [
+              {
+                "value": "",
+                "label": "Same as above"
+              }
+            ],
+            "show_when": [
+              {
+                "field": "anime_enabled",
+                "equals": [
+                  "true"
+                ]
+              }
+            ]
+          },
+          {
+            "key": "anime_quality_profile_id",
+            "label": "Anime quality profile",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "dynamic_options": true,
+            "options": [
+              {
+                "value": "0",
+                "label": "Same as above"
+              }
+            ],
+            "default_value": 0,
+            "show_when": [
+              {
+                "field": "anime_enabled",
+                "equals": [
+                  "true"
+                ]
+              }
+            ]
+          },
+          {
+            "key": "anime_tags",
+            "label": "Anime tags",
+            "control": "ADMIN_FORM_CONTROL_MULTI_SELECT",
+            "dynamic_options": true,
+            "show_when": [
+              {
+                "field": "anime_enabled",
+                "equals": [
+                  "true"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "check_before_save": true,
+      "destination_fields": [
+        "url"
+      ]
+    },
+    {
+      "key": "sonarr_4k",
+      "title": "4K Sonarr",
+      "description": "Series in 4K. Optional. Requires Sonarr.",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"writeOnly\":true},\"root_folder\":{\"type\":\"string\"},\"quality_profile_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"search_on_add\":{\"type\":\"boolean\"},\"monitor\":{\"type\":\"string\"},\"series_type\":{\"type\":\"string\"},\"season_folder\":{\"type\":\"boolean\"},\"metadata_language\":{\"type\":\"integer\"},\"anime_enabled\":{\"type\":\"boolean\"},\"anime_root_folder\":{\"type\":\"string\"},\"anime_quality_profile_id\":{\"type\":\"integer\"},\"anime_tags\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"additionalProperties\":false}",
+      "admin_form": {
+        "fields": [
+          {
+            "key": "url",
+            "label": "Address",
+            "control": "ADMIN_FORM_CONTROL_TEXT",
+            "placeholder": "http://sonarr:8989"
+          },
+          {
+            "key": "api_key",
+            "label": "API key",
+            "control": "ADMIN_FORM_CONTROL_PASSWORD",
+            "description": "In Sonarr: Settings > General > Security.",
+            "secret": true
+          },
+          {
+            "key": "quality_profile_id",
+            "label": "Quality profile",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "description": "Must allow 2160p.",
+            "dynamic_options": true
+          },
+          {
+            "key": "root_folder",
+            "label": "Root folder",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "dynamic_options": true
+          },
+          {
+            "key": "tags",
+            "label": "Tags",
+            "control": "ADMIN_FORM_CONTROL_MULTI_SELECT",
+            "dynamic_options": true
+          },
+          {
+            "key": "search_on_add",
+            "label": "Search right away",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "description": "When off, Sonarr waits for new releases to appear.",
+            "default_value": true
+          },
+          {
+            "key": "season_folder",
+            "label": "Use season folders",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": true
+          },
+          {
+            "key": "monitor",
+            "label": "Episodes to get for a whole series",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "description": "Requests for specific seasons only get those seasons.",
+            "options": [
+              {
+                "value": "all",
+                "label": "All episodes"
+              },
+              {
+                "value": "future",
+                "label": "Future episodes"
+              },
+              {
+                "value": "recent",
+                "label": "Recent episodes (last 90 days and future)"
+              },
+              {
+                "value": "lastSeason",
+                "label": "Last season"
+              },
+              {
+                "value": "firstSeason",
+                "label": "First season"
+              },
+              {
+                "value": "pilot",
+                "label": "Pilot episode"
+              }
+            ],
+            "default_value": "all"
+          },
+          {
+            "key": "series_type",
+            "label": "Series type",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "options": [
+              {
+                "value": "standard",
+                "label": "Standard"
+              },
+              {
+                "value": "daily",
+                "label": "Daily"
+              },
+              {
+                "value": "anime",
+                "label": "Anime"
+              }
+            ],
+            "default_value": "standard"
+          },
+          {
+            "key": "metadata_language",
+            "label": "Metadata language",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "dynamic_options": true,
+            "options": [
+              {
+                "value": "0",
+                "label": "Sonarr default"
+              }
+            ],
+            "default_value": 0
+          },
+          {
+            "key": "anime_enabled",
+            "label": "Different settings for anime",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": false
+          },
+          {
+            "key": "anime_root_folder",
+            "label": "Anime root folder",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "dynamic_options": true,
+            "options": [
+              {
+                "value": "",
+                "label": "Same as above"
+              }
+            ],
+            "show_when": [
+              {
+                "field": "anime_enabled",
+                "equals": [
+                  "true"
+                ]
+              }
+            ]
+          },
+          {
+            "key": "anime_quality_profile_id",
+            "label": "Anime quality profile",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "dynamic_options": true,
+            "options": [
+              {
+                "value": "0",
+                "label": "Same as above"
+              }
+            ],
+            "default_value": 0,
+            "show_when": [
+              {
+                "field": "anime_enabled",
+                "equals": [
+                  "true"
+                ]
+              }
+            ]
+          },
+          {
+            "key": "anime_tags",
+            "label": "Anime tags",
+            "control": "ADMIN_FORM_CONTROL_MULTI_SELECT",
+            "dynamic_options": true,
+            "show_when": [
+              {
+                "field": "anime_enabled",
+                "equals": [
+                  "true"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "check_before_save": true,
+      "destination_fields": [
+        "url"
+      ]
+    }
+  ],
+  "metadata": {
+    "configuration_check": true
+  }
 }
