@@ -301,6 +301,16 @@ func TestRulesWhenARequestIsTriedAgain(t *testing.T) {
 			w.shows(id, attention, "On hold")
 			w.radarr.Delete(438631)
 		}, "radarr:1 more1:1"},
+		"deleted while stopped for lost access": {func(w *world, id string) {
+			w.radarr.Change(438631, func(m *arrtest.Movie) { m.Monitored = false })
+			w.pass(time.Hour)
+			w.doBy(kindRetry, id)
+			delete(w.host.grants[alice], "request")
+			w.pass(time.Hour)
+			w.shows(id, ended, "Stopped")
+			w.radarr.Delete(438631)
+			w.host.grants[alice]["request"] = allowed
+		}, "radarr:1 more1:1"},
 		"the title was removed": {func(w *world, id string) {
 			w.radarr.Delete(438631)
 			w.pass(time.Hour)

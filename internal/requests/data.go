@@ -460,12 +460,13 @@ func (d *recordData) actions(phase pluginv1.RequestPhase, pending bool) []*plugi
 // again forgets what went wrong, so the next look at the service starts over:
 // an entry that is there is monitored and searched again, a missing one added.
 func (d *recordData) again(s settings, mediaType string) {
+	stopped := d.End != nil && d.End.Kind == endAccess
 	d.End = nil
 	d.Attempt++
 	for _, o := range d.Orders {
 		stuck, stays := false, o.staysPut(s, mediaType)
 		for _, p := range o.Parts {
-			if p.State == partGone || p.State == open && p.View.Phase == attention {
+			if p.State == partGone || p.State == open && (stopped || p.View.Phase == attention) {
 				stuck = true
 				*p = part{Season: p.Season, View: requested}
 			}
