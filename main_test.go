@@ -72,6 +72,9 @@ func TestEmbeddedManifestLoads(t *testing.T) {
 	if want := []string{"request_router.v1/arr", "request_system.v1/requests"}; !slices.Equal(got, want) {
 		t.Fatalf("capabilities = %v, want %v", got, want)
 	}
+	if got := m.GetCapabilities()[1].GetRequestSystem().GetImportFromRouter(); got != "arr" {
+		t.Fatalf("import_from_router = %q, want arr", got)
+	}
 }
 
 // The monitor select must offer exactly the policies the plugin accepts, and

@@ -41,12 +41,21 @@ and which requests need approval.
 1. Install or update the plugin.
 2. Open **Settings > Requests** and choose Sonarr & Radarr Requests under **Run
    requests with**.
-3. On the same page, open **Radarr** or **Sonarr** under **Plugin settings**.
-   Enter the address and API key, then select **Check connection**. Choose a
-   quality profile and root folder, then save. Connections added for Silo's
-   built-in system are separate and not used here.
-4. To offer 4K, add a separate 4K Radarr or 4K Sonarr server. Each server can
+3. To reuse built-in connections, select **Import existing settings** when
+   confirming the switch. Silo copies enabled servers and their API keys when
+   the plugin has no settings yet. You can switch back to the original setup.
+4. To configure a server yourself, open **Radarr** or **Sonarr** under **Plugin
+   settings**. Enter the address and API key, then select **Check connection**.
+   Choose a quality profile and root folder, then save.
+5. To offer 4K, add a separate 4K Radarr or 4K Sonarr server. Each server can
    hold a title only once, so one cannot serve both versions.
+
+The import follows the current routing mode. Standard copies the main servers
+and skips paused rules. In Advanced, **Everything else** selects the main
+servers, and compatible rules keep their order, conditions, and overrides. If
+a rule uses an unsupported override, such as a different monitoring policy,
+the import stops without copying any settings. Existing requests stay with
+the system that created them.
 
 If you change a server's address, you must enter its API key again.
 
@@ -118,12 +127,6 @@ request notifies approvers and sends nothing.
 If monitoring for a requested season is turned off in Sonarr, the plugin turns
 it back on once, in case another change undid it. If it is turned off again, the
 plugin leaves it off, and an administrator can try again.
-
-### What it does not do yet
-
-- It does not take over requests made with Silo's built-in system or another
-  plugin.
-- It does not take over the servers and routing rules of Silo's built-in system.
 
 ## Fulfill requests for Silo's built-in system
 

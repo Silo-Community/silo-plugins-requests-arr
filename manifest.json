@@ -343,7 +343,8 @@
       "description": "Runs requests with Sonarr and Radarr: form, ordering, and status.",
       "request_system": {
         "revision": 1,
-        "supports_rules": true
+        "supports_rules": true,
+        "import_from_router": "arr"
       }
     }
   ],
