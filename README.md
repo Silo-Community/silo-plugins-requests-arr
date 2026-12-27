@@ -61,7 +61,7 @@ right away, minimum availability, series type, season folders, metadata
 language, whole-series monitoring policy, and anime overrides. Turning
 **Monitor movies** off adds movies unmonitored without searching.
 
-For anime overrides, the plugin uses Silo's anime classification when known and falls back to the genres from Radarr or Sonarr otherwise. When a delivered regular season from a whole-series request is lost while other delivered seasons remain, the request reports which season was deleted and does not reorder it.
+For anime overrides, the plugin uses Silo's anime classification when known and falls back to the genres from Radarr or Sonarr otherwise. When a delivered regular season from a whole-series request is lost while other delivered seasons remain, the request reports which season was deleted and does not reorder it. If all delivered seasons disappear and a single partial or hidden copy returns, the request stays removed until each delivered season returns with complete, visible media.
 
 ### When something is deleted
 
