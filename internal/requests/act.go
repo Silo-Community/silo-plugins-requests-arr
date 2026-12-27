@@ -95,6 +95,9 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 	}
 
 	data := newData(req.GetOrigin(), versions, planned.routes, choice.seasons)
+	if facts := req.GetTitleFacts(); facts != nil {
+		data.Anime = new(facts.GetAnime())
+	}
 	if len(choice.seasons) > 0 {
 		data.learnAll(choice.seasons, req.GetTitleSeasons())
 	}

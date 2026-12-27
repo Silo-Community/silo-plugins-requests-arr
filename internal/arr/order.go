@@ -35,6 +35,8 @@ const (
 // missing: it is then looked up by TMDBID.
 type Order struct {
 	Request
+	// Anime overrides the provider's classification when Silo supplied one.
+	Anime *bool
 	// UHD orders a 4K copy. The quality profile has to allow 4K, and for any
 	// other order it must not.
 	UHD bool

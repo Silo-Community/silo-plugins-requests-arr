@@ -8,12 +8,7 @@ and Radarr. Choose how to use it in Silo under **Settings > Requests**:
 | [Sonarr & Radarr Requests](#run-requests-with-the-plugin) | Runs requests itself: the form, ordering, and status people see | One Standard and one 4K server each for Radarr and Sonarr, plus extra servers for [rules](#rules-and-more-servers) |
 | [Silo (built in)](#fulfill-requests-for-silos-built-in-system) | Orders what Silo's built-in system approved | Multiple connections, chosen by Silo's routing rules |
 
-Updating the plugin changes nothing until you switch under **Run requests
-with**. Running requests with the plugin requires a Silo server with
-`request_system.v1`, which no released version has yet. Rules also require a
-Silo server that supports them; without rule support, every request goes to the
-main servers. An older Silo server cannot install or load a plugin version that
-includes `request_system.v1`.
+Running requests with the plugin requires a Silo server that supports `request_system.v1`, which no released server includes yet, and older servers cannot install or load a plugin version that declares it. Rules also require a Silo server with rule support, and without it every request goes to the main servers. Updating preserves existing configured built-in integrations and any previous request system choice until you switch under **Run requests with**. When a server has no configured built-in servers and no previous selection, Silo automatically switches to this plugin once it is the only installed request plugin and reports ready after you configure it on the plugin page or under **Settings > Requests**.
 
 ## Run requests with the plugin
 
@@ -65,6 +60,8 @@ Each server has the same options as a built-in system connection: tags, search
 right away, minimum availability, series type, season folders, metadata
 language, whole-series monitoring policy, and anime overrides. Turning
 **Monitor movies** off adds movies unmonitored without searching.
+
+For anime overrides, the plugin uses Silo's anime classification when known and falls back to the genres from Radarr or Sonarr otherwise. When a delivered regular season from a whole-series request is lost while other delivered seasons remain, the request reports which season was deleted and does not reorder it.
 
 ### Rules and more servers
 

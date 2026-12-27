@@ -224,7 +224,9 @@ func (s *Server) ListConfigOptions(ctx context.Context, req *pluginv1.ListConfig
 	in.Kind = kind
 
 	var opts *arr.IntegrationOptions
+	media := "movie"
 	if in.Kind == "sonarr" {
+		media = "series"
 		opts, err = arr.NewSonarrClient(nil).ListSeriesIntegrationOptions(ctx, in)
 	} else {
 		opts, err = arr.NewRadarrClient(nil).ListMovieIntegrationOptions(ctx, in)
@@ -261,6 +263,7 @@ func (s *Server) ListConfigOptions(ctx context.Context, req *pluginv1.ListConfig
 			"tags":                     tg,
 			"anime_tags":               tg,
 			"metadata_language":        ml,
+			"supported_media_types":    {Options: []*pluginv1.ConfigOption{{Value: media, Label: media}}},
 			"service_kind":             {Options: []*pluginv1.ConfigOption{{Value: kind, Label: label}}},
 		},
 	}, nil
