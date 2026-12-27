@@ -329,6 +329,15 @@ func (j *job) follow(ctx context.Context, o *order) error {
 			return nil
 		}
 		o.Failures = 0
+		if o.CheckEntry {
+			// A retry can beat the next poll after a deletion. Start over
+			// once with the new route, even if that is the main server.
+			if !moved && (report.Gone || write != nil && write.Name == arr.WriteAdd) {
+				*o = order{Version: o.Version, Route: o.IfGone, Parts: o.Parts}
+				return j.follow(ctx, o)
+			}
+			o.CheckEntry, o.IfGone = false, nil
+		}
 		if report.Gone {
 			j.gone(wanted)
 			return nil

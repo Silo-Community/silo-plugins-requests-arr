@@ -175,7 +175,10 @@ func (r *route) apply(found *service) *service {
 // fetched twice.
 func (d *recordData) reroute(rules []*pluginv1.RequestRule) {
 	for _, o := range d.Orders {
-		if !o.sent() && !o.Stays {
+		switch {
+		case o.CheckEntry:
+			_, o.IfGone = decide(o.Version, rules)
+		case !o.sent():
 			_, o.Route = decide(o.Version, rules)
 		}
 	}

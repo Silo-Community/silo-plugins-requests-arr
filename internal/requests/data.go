@@ -65,9 +65,10 @@ type order struct {
 	Refusals int       `json:"refusals,omitempty"`
 	// Failures counts how often in a row the service could not be reached.
 	Failures int `json:"failures,omitempty"`
-	// Stays: it is tried again at the server that has it, whatever the rules
-	// say now. It matters until something is sent there again.
-	Stays bool `json:"stays,omitempty"`
+	// A retry checks the original server first. If it no longer has the
+	// title, IfGone is the route chosen at retry or approval (nil for main).
+	CheckEntry bool   `json:"check_entry,omitempty"`
+	IfGone     *route `json:"if_gone,omitempty"`
 }
 
 // part is what a person follows on its own: a movie, a series or one season.
@@ -470,11 +471,12 @@ func (d *recordData) again(s settings, mediaType string) {
 			}
 		}
 		if stuck {
-			server := ""
+			next := order{Version: o.Version, Route: o.Route, Parts: o.Parts, CheckEntry: stays}
 			if stays {
-				server = o.Server
+				next.Server = o.Server
+				next.Note.EntryID, next.Note.TVDBID = o.Note.EntryID, o.Note.TVDBID
 			}
-			*o = order{Version: o.Version, Route: o.Route, Server: server, Parts: o.Parts, Stays: stays}
+			*o = next
 		}
 	}
 }

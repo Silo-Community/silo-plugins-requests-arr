@@ -295,6 +295,12 @@ func TestRulesWhenARequestIsTriedAgain(t *testing.T) {
 			w.radarr.SetQueue(arrtest.Download{ID: "a", EntryID: 101, Status: "failed", State: "failed"})
 			w.pass(time.Hour)
 		}, "radarr:1"},
+		"deleted just before retry": {func(w *world, id string) {
+			w.radarr.Change(438631, func(m *arrtest.Movie) { m.Monitored = false })
+			w.pass(time.Hour)
+			w.shows(id, attention, "On hold")
+			w.radarr.Delete(438631)
+		}, "radarr:1 more1:1"},
 		"the title was removed": {func(w *world, id string) {
 			w.radarr.Delete(438631)
 			w.pass(time.Hour)
