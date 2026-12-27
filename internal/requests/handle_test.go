@@ -565,6 +565,29 @@ func TestWholeSeriesTracksDeliveredSeasons(t *testing.T) {
 	}
 }
 
+func TestRemovedSeriesWaitsForVisibleDelivery(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, arcane, nil)
+	w.deliver()
+	both := seriesFacts(join(season(1, 1080), season(2, 1080)))
+	w.inLibrary(arcane, both)
+	w.shows(id, done, "Available")
+	w.inLibrary(arcane, seriesFacts(nil))
+	w.shows(id, removed, "Removed")
+
+	w.inLibrary(arcane, seriesFacts(map[int]int32{1001: 1080}))
+	w.shows(id, removed, "Removed")
+	// A scan may only list the first season so far.
+	w.inLibrary(arcane, &pluginv1.LibraryTitleFacts{Present: true, Seasons: both.Seasons[:1]})
+	w.shows(id, removed, "Removed")
+	w.host.hidden[alice] = true
+	w.inLibrary(arcane, both)
+	w.shows(id, removed, "Removed")
+	w.host.hidden[alice] = false
+	w.inLibrary(arcane, both)
+	w.shows(id, done, "Available")
+}
+
 // The first request of a whole series after others took single seasons.
 func TestWholeSeriesSonarrHas(t *testing.T) {
 	w := newWorld(t)

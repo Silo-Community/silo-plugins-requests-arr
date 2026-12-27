@@ -149,6 +149,8 @@ func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) er
 	key := partKey{j.mediaType(), o.Version, p.Season}
 	any := p.AnyFile || o.Version == standard && (!j.settings.offers4K(j.mediaType()) || unit != nil && unit.UHD)
 	have, missing, seasons := j.library.count(key, any)
+	// The service can know that no more episodes can be had than are there.
+	arrived := have > 0 && (missing == 0 || unit != nil && unit.State == arr.OnDisk && have >= unit.Files)
 	// Compare only the seasons that were delivered. A later premiere can
 	// neither cause a loss nor make up for a season that disappeared.
 	if len(p.Delivered) > 0 {
@@ -164,14 +166,16 @@ func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) er
 		if len(lost) == len(p.Delivered) {
 			return j.lose(ctx, p, key, any)
 		}
-		p.State, p.Only4K, p.View = partDone, false, availableView
-		if len(lost) > 0 {
-			p.View.Detail = clipText(joinWords(lost) + " " + wasOrWere(lost) + " deleted.")
+		if p.State == partDone {
+			p.View = availableView
+			if len(lost) > 0 {
+				p.View.Detail = clipText(joinWords(lost) + " " + wasOrWere(lost) + " deleted.")
+			}
+			return nil
 		}
-		return nil
+		// A scan may still omit a whole season after a removal.
+		arrived = arrived && len(lost) == 0
 	}
-	// The service can know that no more episodes can be had than are there.
-	arrived := have > 0 && (missing == 0 || unit != nil && unit.State == arr.OnDisk && have >= unit.Files)
 	switch p.State {
 	case partDone:
 		// Silo sends another event once it is sure that a copy is gone. Until
@@ -183,6 +187,9 @@ func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) er
 	case partLost:
 		switch {
 		case arrived:
+			if seen, err := j.canSee(ctx, key, any); err != nil || !seen {
+				return err
+			}
 			p.State, p.AnyFile, p.Only4K, p.View, p.Delivered = partDone, any, false, availableView, seasons
 		case p.Only4K && !j.library.facts.GetSettling():
 			return j.lose(ctx, p, key, any) // the 4K file can be gone by now
