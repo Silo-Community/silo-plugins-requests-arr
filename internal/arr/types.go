@@ -77,7 +77,9 @@ type Instance struct {
 	AnimeRootFolder       string
 	AnimeQualityProfileID *int
 	AnimeTags             []int
-	Options               map[string]any // search_on_add, minimum_availability, series_type, season_folder, monitor, metadata_language
+	// FixedSeriesType keeps Options' series_type for anime as well.
+	FixedSeriesType bool
+	Options         map[string]any // search_on_add, minimum_availability, series_type, season_folder, monitor, metadata_language
 }
 
 type FulfillmentResult struct {

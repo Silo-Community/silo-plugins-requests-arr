@@ -31,7 +31,7 @@ func (w *world) check(t *testing.T, slot string, edited map[string]any, beforeSa
 	req := &pluginv1.TestConfigurationRequest{EditedKey: slot, BeforeSave: beforeSave}
 	entries := map[string]map[string]any{}
 	for key, s := range w.config {
-		entries[key] = map[string]any{"url": s.URL, "api_key": s.APIKey, "root_folder": s.RootFolder, "quality_profile_id": s.QualityProfileID}
+		entries[key] = map[string]any{"url": s.URL, "api_key": s.APIKey, "root_folder": s.RootFolder, "quality_profile_id": s.QualityProfileID, "name": s.Name, "version": s.Version}
 	}
 	entries[slot] = edited
 	for key, value := range entries {

@@ -26,5 +26,5 @@ func main() {
 		return nil
 	})
 	runtime.ServeManifestWithOptions(manifestJSON, version, runtime.CapabilityServers{RequestRouter: router.New()},
-		runtime.WithRequestSystem(system), runtime.WithConfigure(system.Configure), runtime.WithConfigurationChecks(requests.Checks{}))
+		runtime.WithRequestSystem(system), runtime.WithRequestRules(system), runtime.WithConfigure(system.Configure), runtime.WithConfigurationChecks(requests.Checks{}))
 }

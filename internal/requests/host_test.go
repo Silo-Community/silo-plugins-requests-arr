@@ -448,6 +448,7 @@ type world struct {
 	radarr4 *arrtest.Radarr
 	sonarr  *arrtest.Sonarr
 	sonarr4 *arrtest.Sonarr
+	more    []*arrtest.Service // servers only rules send titles to
 	events  int
 }
 
@@ -498,6 +499,11 @@ func (w *world) configure(change func(settings)) {
 	change(next)
 	w.config = next
 	w.plugin.settings.Store(&next)
+}
+
+// services are all servers.
+func (w *world) services() []*arrtest.Service {
+	return append([]*arrtest.Service{&w.radarr.Service, &w.radarr4.Service, &w.sonarr.Service, &w.sonarr4.Service}, w.more...)
 }
 
 // restart replaces the plugin's process.

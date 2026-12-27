@@ -5,10 +5,10 @@ and Radarr. Choose how to use it in Silo under **Settings > Requests**:
 
 | Run requests with | What the plugin does | Servers |
 | --- | --- | --- |
-| [Sonarr & Radarr Requests](#run-requests-with-the-plugin) | Runs requests itself: the form, ordering, and status people see | One Standard and one 4K server each for Radarr and Sonarr |
+| [Sonarr & Radarr Requests](#run-requests-with-the-plugin) | Runs requests itself: the form, ordering, and status people see | One Standard and one 4K server each for Radarr and Sonarr, plus extra servers for [rules](#rules-and-more-servers) |
 | [Silo (built in)](#fulfill-requests-for-silos-built-in-system) | Orders what Silo's built-in system approved | Multiple connections, chosen by Silo's routing rules |
 
-Running requests with the plugin requires a Silo server that supports `request_system.v1`, which no released server includes yet, and older servers cannot install or load a plugin version that declares it. Updating preserves existing configured built-in integrations and any previous request system choice until you switch under **Run requests with**. When a server has no configured built-in servers and no previous selection, Silo automatically switches to this plugin once it is the only installed request plugin and reports ready after you configure it on the plugin page or under **Settings > Requests**.
+Running requests with the plugin requires a Silo server that supports `request_system.v1`, which no released server includes yet, and older servers cannot install or load a plugin version that declares it. Rules also require a Silo server with rule support, and without it every request goes to the main servers. Updating preserves existing configured built-in integrations and any previous request system choice until you switch under **Run requests with**. When a server has no configured built-in servers and no previous selection, Silo automatically switches to this plugin once it is the only installed request plugin and reports ready after you configure it on the plugin page or under **Settings > Requests**.
 
 ## Run requests with the plugin
 
@@ -63,6 +63,42 @@ language, whole-series monitoring policy, and anime overrides. Turning
 
 For anime overrides, the plugin uses Silo's anime classification when known and falls back to the genres from Radarr or Sonarr otherwise. When a delivered regular season from a whole-series request is lost while other delivered seasons remain, the request reports which season was deleted and does not reorder it. If all delivered seasons disappear and a single partial or hidden copy returns, the request stays removed until each delivered season returns with complete, visible media.
 
+### Rules and more servers
+
+Rules send specific titles elsewhere, such as anime to a separate Sonarr or
+family movies to another folder. Manage rules in Silo under **Settings >
+Requests**, where you can set their order, choose what they match (genre,
+language, rating, requester, and more), and test them against a title.
+Separately for Standard and 4K, each rule can set:
+
+- **A server.** Either a main server or one added under **More Radarr servers**
+  or **More Sonarr servers**. Extra servers receive only what a rule sends them.
+- **Settings on that server.** Quality profile, root folder, tags, and minimum
+  availability (movies) or series type (series). Any setting you leave unset
+  stays as configured on the server, including its anime overrides.
+- **No 4K copy.** 4K is not offered for matching titles.
+
+For each version, the first matching rule that chooses a server or "No 4K copy"
+decides. If no rule decides, the title goes to the main server. If there is no
+main Standard server, people can request only titles that a rule sends to a
+Standard server.
+
+- The plugin saves the choice with the request. Approving a request or trying it
+  again re-evaluates the current rules, but only for a version that has not been
+  sent yet, whose title was removed from its server, or whose server is no longer
+  configured. Any other version stays on its server, even after a failed
+  download, so two servers never look for the same title. To move it, delete the
+  title from the old server before trying again.
+- Silo keeps your rules if you uninstall the plugin, but not its servers. After
+  adding extra servers again, choose them again in the rules that used them.
+- If a rule names a server that was removed or belongs to the other version, or
+  a quality profile that does not fit, the plugin sends nothing and notifies
+  approvers. It never falls back to another server.
+- Rules do not check your other servers for existing titles. If a series is
+  already in one Sonarr and a rule now chooses another, new seasons go to the
+  second server.
+- Requesters never see server or rule names.
+
 ### When something is deleted
 
 | What happened | Request status | What the plugin does |
@@ -87,9 +123,7 @@ plugin leaves it off, and an administrator can try again.
 
 - It does not take over requests made with Silo's built-in system or another
   plugin.
-- It supports one Standard and one 4K server each for Radarr and Sonarr. Beyond
-  per-server anime overrides, it has no routing rules by genre, language, or
-  user.
+- It does not take over the servers and routing rules of Silo's built-in system.
 
 ## Fulfill requests for Silo's built-in system
 
