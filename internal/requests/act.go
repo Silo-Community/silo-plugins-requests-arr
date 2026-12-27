@@ -166,6 +166,28 @@ func (s *Server) change(ctx context.Context, host Host, req *pluginv1.RequestAct
 		return &pluginv1.RequestActionResponse{Result: &pluginv1.RequestActionResponse_Form{Form: &pluginv1.RequestForm{Title: quoted(record.GetTitle())}}}, nil
 	}
 
+	// While this request was stopped someone may have asked for the whole
+	// series or one of its seasons. Those claims have different unique keys.
+	if req.GetKind() == pluginv1.RequestActionKind_REQUEST_ACTION_KIND_RETRY && record.GetTitle().GetMediaType() == series {
+		taken, err := requestedParts(ctx, host, record.GetTitle(), record.GetId())
+		if err != nil {
+			return nil, err
+		}
+		for _, o := range data.Orders {
+			if !o.open() {
+				continue
+			}
+			var seasons []int
+			for _, p := range o.Parts {
+				if p.State == open && p.Season != arr.WholeTitle {
+					seasons = append(seasons, p.Season)
+				}
+			}
+			if problem := conflict(record.GetTitle(), []string{o.Version}, seasons, taken); problem != "" {
+				return refuse(requestsystem.RefusedRequested, problem), nil
+			}
+		}
+	}
 	record.DueAt = timestamppb.New(s.now())
 	if req.GetKind() == pluginv1.RequestActionKind_REQUEST_ACTION_KIND_CANCEL {
 		record.DueAt = nil
@@ -349,25 +371,33 @@ func (s *Server) holdings(ctx context.Context, host Host, req *pluginv1.RequestA
 	if len(facts) != 1 {
 		return holdings{}, errors.New("the library did not answer for the title")
 	}
-	out := holdings{mediaType: title.GetMediaType(), library: newShelf(facts[0], s.now()), anyFile: anyFile, taken: map[partKey]bool{}}
+	taken, err := requestedParts(ctx, host, title, "")
+	return holdings{mediaType: title.GetMediaType(), library: newShelf(facts[0], s.now()), anyFile: anyFile, taken: taken}, err
+}
+
+func requestedParts(ctx context.Context, host Host, title *pluginv1.RequestTitle, except string) (map[partKey]bool, error) {
 	records, err := host.FindRecordsByTitle(ctx, title, true)
 	if err != nil {
-		return holdings{}, err
+		return nil, err
 	}
+	taken := map[partKey]bool{}
 	for _, record := range records {
+		if record.GetId() == except {
+			continue
+		}
 		data, err := decodeData(record)
 		if err != nil {
-			return holdings{}, err
+			return nil, err
 		}
 		for _, o := range data.Orders {
 			for _, p := range o.Parts {
 				if p.State == open {
-					out.taken[partKey{title.GetMediaType(), o.Version, p.Season}] = true
+					taken[partKey{title.GetMediaType(), o.Version, p.Season}] = true
 				}
 			}
 		}
 	}
-	return out, nil
+	return taken, nil
 }
 
 // has reports whether the library has all of these seasons in the version. No

@@ -163,6 +163,34 @@ func TestATitleIsRequestedOnce(t *testing.T) {
 	}
 }
 
+func TestRetryRespectsOverlappingSeriesRequests(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		first, second []int32
+	}{
+		{"retry season", []int32{1}, nil},
+		{"retry whole series", nil, []int32{1}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := newWorld(t)
+			id := w.request(bob, arcane, nil, test.first...)
+			w.deliver()
+			w.sonarr.Delete(arcTVDB)
+			w.pass(3 * time.Hour)
+			w.offers(id, actRetry)
+			other := w.request(alice, arcane, nil, test.second...)
+			if got := w.do(boss, kindRetry, id); got.GetRefused().GetCode() != requestsystem.RefusedRequested {
+				t.Fatalf("retry while covered by another request: %v", got)
+			}
+			w.shows(id, ended, "Removed before arrival")
+			w.do(alice, kindCancel, other)
+			if got := w.do(boss, kindRetry, id); got.GetDone() == nil {
+				t.Errorf("retry after cancellation: %v", got)
+			}
+		})
+	}
+}
+
 // Two people can ask at the same moment. Neither sees the other's request, and
 // the host's unique keys decide.
 func TestTwoPeopleAtOnce(t *testing.T) {
