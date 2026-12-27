@@ -35,6 +35,8 @@ type recordData struct {
 	Origin  string   `json:"origin,omitempty"`
 	Orders  []*order `json:"orders"`
 	End     *ending  `json:"end,omitempty"`
+	// Anime is Silo's decision at creation. Older requests have no decision.
+	Anime *bool `json:"anime,omitempty"`
 	// Seasons describe the seasons as Silo numbers them, for a Sonarr that
 	// numbers them differently. Those nobody asked for are here too: they show
 	// which of Sonarr's seasons are not the requested ones.
@@ -71,6 +73,8 @@ type part struct {
 	AnyFile bool `json:"any_file,omitempty"`
 	// Only4K: this Standard part is gone, and a 4K file is there instead.
 	Only4K bool `json:"only_4k,omitempty"`
+	// Delivered is the set of regular seasons present when a whole series arrived.
+	Delivered []int `json:"delivered,omitempty"`
 	// OnDiskAt is when the service first had the files, LostAt when they were
 	// first found missing after that, and WantedAt when a search began.
 	// AddingAt is when the service was first seen adding the title.
@@ -347,7 +351,7 @@ func (d *recordData) summary() (phase pluginv1.RequestPhase, label, detail, reas
 	var lead *part
 	var leadLabel string
 	counts := map[partState]int{}
-	var lost, only4K, gone []string
+	var lost, only4K, gone, missing []string
 	total := 0
 	for _, o := range d.Orders {
 		for _, p := range o.Parts {
@@ -355,6 +359,8 @@ func (d *recordData) summary() (phase pluginv1.RequestPhase, label, detail, reas
 			counts[p.State]++
 			name := d.partLabel(o.Version, p.Season)
 			switch {
+			case p.State == partDone && p.View.Detail != "":
+				missing = append(missing, p.View.Detail)
 			case p.State == partLost && p.Only4K:
 				only4K = append(only4K, name)
 			case p.State == partLost:
@@ -367,7 +373,6 @@ func (d *recordData) summary() (phase pluginv1.RequestPhase, label, detail, reas
 			}
 		}
 	}
-	var missing []string
 	if len(lost) > 0 {
 		missing = append(missing, joinWords(lost)+" "+wasOrWere(lost)+" deleted.")
 	}
@@ -393,7 +398,7 @@ func (d *recordData) summary() (phase pluginv1.RequestPhase, label, detail, reas
 		}
 		return lead.View.Phase, lead.View.Label, detail, reason
 	case counts[partDone] > 0:
-		return done, "", strings.Join(missing, " "), ""
+		return done, "", clipText(strings.Join(missing, " ")), ""
 	case len(only4K) > 0 && len(lost) == 0:
 		return removed, only4KView.Label, only4KView.Detail + " You can request Standard again.", ""
 	case len(only4K) > 0:

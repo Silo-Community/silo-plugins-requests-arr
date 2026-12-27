@@ -154,7 +154,7 @@ func (c *SonarrClient) SubmitSeries(ctx context.Context, req Request, integratio
 		return FulfillmentResult{}, fmt.Errorf("sonarr: quality profile is required")
 	}
 	if req.TVDBID == nil || *req.TVDBID <= 0 {
-		return FulfillmentResult{}, fmt.Errorf("sonarr: tvdb_id is required")
+		return FulfillmentResult{}, fmt.Errorf("The series provider requires a TVDB ID, and the plugin could not resolve one for this series. Check the title's IDs and try again.")
 	}
 
 	client := httpclient.New(integration.BaseURL, integration.APIKeyRef, c.httpClient)

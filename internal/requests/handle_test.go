@@ -527,6 +527,44 @@ func TestWholeSeries(t *testing.T) {
 	w.shows(id, done, "Available")
 }
 
+func TestWholeSeriesTracksDeliveredSeasons(t *testing.T) {
+	w := newWorld(t)
+	id := w.request(alice, arcane, nil)
+	w.deliver()
+	both := join(season(1, 1080), season(2, 1080))
+	w.inLibrary(arcane, seriesFacts(both))
+	w.shows(id, done, "Available")
+	writes := len(w.sonarr.Writes())
+
+	// Season 3 airs later. Nothing the requester received has been lost.
+	w.restart()
+	w.pass(60 * 24 * time.Hour)
+	w.inLibrary(arcane, seriesFacts(both))
+	if got := w.record(id).Detail; got != "" {
+		t.Fatalf("new episodes changed a delivery: %q", got)
+	}
+
+	// Season 3 arriving cannot cover for the loss of season 2.
+	changed := seriesFacts(join(season(1, 1080), season(3, 1080)))
+	changed.Settling = true
+	w.inLibrary(arcane, changed)
+	if got := w.record(id).Detail; got != "" {
+		t.Fatalf("reported a loss while settling: %q", got)
+	}
+	changed.Settling = false
+	w.inLibrary(arcane, changed)
+	if got := w.record(id).Detail; got != "Season 2 was deleted." {
+		t.Errorf("after losing season 2: %q", got)
+	}
+	if len(w.sonarr.Writes()) != writes || w.record(id).DueAt != nil {
+		t.Error("a missing season restarted a completed order")
+	}
+	w.inLibrary(arcane, seriesFacts(both))
+	if got := w.record(id).Detail; got != "" {
+		t.Errorf("restored season still missing: %q", got)
+	}
+}
+
 // The first request of a whole series after others took single seasons.
 func TestWholeSeriesSonarrHas(t *testing.T) {
 	w := newWorld(t)
@@ -755,6 +793,35 @@ func TestAnimeGoesToItsOwnFolder(t *testing.T) {
 	w.deliver()
 	if p := w.sonarr.Payload; p["rootFolderPath"] != "/anime" || p["seriesType"] != "anime" || len(p["tags"].([]any)) != 1 {
 		t.Errorf("added with %v", p)
+	}
+}
+
+func TestAnimeOverridesFollowSiloWhenProvidersDisagree(t *testing.T) {
+	w := newWorld(t)
+	anime := arcaneIn()
+	anime.Anime = true
+	w.sonarr = arrtest.NewSonarr(t, w.clock.now, anime)
+	w.configure(func(s settings) {
+		s["sonarr"].URL = w.sonarr.URL
+		for _, key := range []string{"sonarr", "radarr"} {
+			s[key].AnimeEnabled, s[key].AnimeRootFolder = true, "/anime"
+		}
+	})
+	for _, title := range []*pluginv1.RequestTitle{arcane, dune} {
+		resp := w.act(alice, &pluginv1.RequestActionRequest{
+			Kind: kindCreate, Title: title, TitleFacts: &pluginv1.RequestTitleFacts{Anime: title == dune},
+		})
+		if resp.GetDone() == nil {
+			t.Fatal(resp)
+		}
+	}
+	w.restart()
+	w.deliver()
+	if p := w.sonarr.Payload; p["rootFolderPath"] != arrtest.Folder || p["seriesType"] != "standard" {
+		t.Errorf("Silo marked the series as non-anime: %v", p)
+	}
+	if p := w.radarr.Payload; p["rootFolderPath"] != "/anime" {
+		t.Errorf("Silo marked the movie as anime: %v", p)
 	}
 }
 

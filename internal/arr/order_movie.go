@@ -42,8 +42,11 @@ type lookedUpTitle struct {
 	} `json:"originalLanguage"`
 }
 
-// anime reports a title TheTVDB calls anime, or an animated one in Japanese.
-func (t lookedUpTitle) anime() bool {
+// anime falls back to the provider's genres and language for older requests.
+func (t lookedUpTitle) anime(host *bool) bool {
+	if host != nil {
+		return *host
+	}
 	has := func(genre string) bool {
 		return slices.ContainsFunc(t.Genres, func(g string) bool { return strings.EqualFold(g, genre) })
 	}
@@ -159,7 +162,7 @@ func (c *OrderClient) addMovie(ctx context.Context, o Order) (*Write, error) {
 		return nil, &BlockedError{Reason: "This movie could not be found. An administrator needs to check it.", Detail: fmt.Sprintf("Radarr returned a different movie for TMDB ID %d.", o.TMDBID)}
 	}
 	movie.TMDBID = o.TMDBID
-	in := c.instanceFor(movie.anime())
+	in := c.instanceFor(movie.anime(o.Anime))
 	if err := c.checkSettings(in); err != nil {
 		return nil, err
 	}

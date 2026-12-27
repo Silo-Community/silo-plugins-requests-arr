@@ -148,7 +148,28 @@ func (j *job) changed() bool {
 func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) error {
 	key := partKey{j.mediaType(), o.Version, p.Season}
 	any := p.AnyFile || o.Version == standard && (!j.settings.offers4K(j.mediaType()) || unit != nil && unit.UHD)
-	have, missing := j.library.count(key, any)
+	have, missing, seasons := j.library.count(key, any)
+	// Compare only the seasons that were delivered. A later premiere can
+	// neither cause a loss nor make up for a season that disappeared.
+	if len(p.Delivered) > 0 {
+		if j.library.facts.GetSettling() {
+			return nil
+		}
+		var lost []string
+		for _, season := range p.Delivered {
+			if !slices.Contains(seasons, season) {
+				lost = append(lost, j.data.partLabel(o.Version, season))
+			}
+		}
+		if len(lost) == len(p.Delivered) {
+			return j.lose(ctx, p, key, any)
+		}
+		p.State, p.Only4K, p.View = partDone, false, availableView
+		if len(lost) > 0 {
+			p.View.Detail = clipText(joinWords(lost) + " " + wasOrWere(lost) + " deleted.")
+		}
+		return nil
+	}
 	// The service can know that no more episodes can be had than are there.
 	arrived := have > 0 && (missing == 0 || unit != nil && unit.State == arr.OnDisk && have >= unit.Files)
 	switch p.State {
@@ -162,7 +183,7 @@ func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) er
 	case partLost:
 		switch {
 		case arrived:
-			p.State, p.AnyFile, p.Only4K, p.View = partDone, any, false, availableView
+			p.State, p.AnyFile, p.Only4K, p.View, p.Delivered = partDone, any, false, availableView, seasons
 		case p.Only4K && !j.library.facts.GetSettling():
 			return j.lose(ctx, p, key, any) // the 4K file can be gone by now
 		}
@@ -185,7 +206,7 @@ func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) er
 		j.later(whileUnreleased)
 		return nil
 	}
-	*p = part{Season: p.Season, State: partDone, AnyFile: any, View: availableView}
+	*p = part{Season: p.Season, State: partDone, AnyFile: any, View: availableView, Delivered: seasons}
 	return nil
 }
 
@@ -205,7 +226,7 @@ func (j *job) lose(ctx context.Context, p *part, key partKey, any bool) error {
 		return nil
 	}
 	key.version = uhd
-	if have, _ := j.library.count(key, false); have == 0 {
+	if have, _, _ := j.library.count(key, false); have == 0 {
 		return nil
 	}
 	seen, err := j.canSee(ctx, key, false)
@@ -231,7 +252,7 @@ func (j *job) canSee(ctx context.Context, key partKey, any bool) (bool, error) {
 		seen := newShelf(facts[0], j.now())
 		j.visible = &seen
 	}
-	have, _ := j.visible.count(key, any)
+	have, _, _ := j.visible.count(key, any)
 	return have > 0, nil
 }
 
@@ -242,7 +263,7 @@ func (j *job) hidden(o *order, p *part) bool {
 		return false
 	}
 	key, any := partKey{j.mediaType(), o.Version, p.Season}, o.Version == standard && !j.settings.offers4K(j.mediaType())
-	seen, _ := j.visible.count(key, any)
+	seen, _, _ := j.visible.count(key, any)
 	return seen == 0 && j.library.complete(key, any)
 }
 
@@ -394,7 +415,7 @@ func (j *job) gone(wanted []*part) {
 
 func (j *job) request(o *order, wanted []*part) arr.Order {
 	title := j.record.GetTitle()
-	out := arr.Order{UHD: o.Version == uhd, Request: arr.Request{
+	out := arr.Order{UHD: o.Version == uhd, Anime: j.data.Anime, Request: arr.Request{
 		MediaType: arr.MediaType(title.GetMediaType()), TMDBID: number(title, "tmdb"), Title: title.GetName(), Year: int(title.GetYear()),
 	}}
 	if tvdb := number(title, "tvdb"); tvdb > 0 {

@@ -49,9 +49,9 @@ func connTo(t *testing.T, baseURL, kind string) *pluginv1.RouterConnection {
 }
 
 func TestListConfigOptionsReportsDetectedService(t *testing.T) {
-	for _, tc := range []struct{ app, kind, label string }{
-		{"Sonarr", "sonarr", "Sonarr 4.0.14.2939"},
-		{"Radarr", "radarr", "Radarr 4.0.14.2939"},
+	for _, tc := range []struct{ app, kind, label, media string }{
+		{"Sonarr", "sonarr", "Sonarr 4.0.14.2939", "series"},
+		{"Radarr", "radarr", "Radarr 4.0.14.2939", "movie"},
 	} {
 		t.Run(tc.app, func(t *testing.T) {
 			srv := arrServer(t, tc.app, http.StatusOK)
@@ -67,6 +67,10 @@ func TestListConfigOptionsReportsDetectedService(t *testing.T) {
 			got := resp.GetOptionsByField()["service_kind"].GetOptions()
 			if len(got) != 1 || got[0].GetValue() != tc.kind || got[0].GetLabel() != tc.label {
 				t.Fatalf("service_kind options = %v, want one %s %q", got, tc.kind, tc.label)
+			}
+			media := resp.GetOptionsByField()["supported_media_types"].GetOptions()
+			if len(media) != 1 || media[0].GetValue() != tc.media {
+				t.Fatalf("supported media = %v, want %s", media, tc.media)
 			}
 			if n := len(resp.GetOptionsByField()["quality_profile_id"].GetOptions()); n != 1 {
 				t.Fatalf("quality profiles = %d, want 1", n)

@@ -112,7 +112,7 @@ func (c *OrderClient) addSeries(ctx context.Context, o Order, note *OrderNote) (
 	if err != nil {
 		return nil, err
 	}
-	in := c.instanceFor(found.anime())
+	in := c.instanceFor(found.anime(o.Anime))
 	if err := c.checkSettings(in); err != nil {
 		return nil, err
 	}
