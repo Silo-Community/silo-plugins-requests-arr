@@ -584,6 +584,8 @@ func TestRemovedSeriesWaitsForVisibleDelivery(t *testing.T) {
 	w.inLibrary(arcane, both)
 	w.shows(id, removed, "Removed")
 	w.host.hidden[alice] = false
+	// Season 3 has aired since the original delivery. It was never requested.
+	w.pass(60 * 24 * time.Hour)
 	w.inLibrary(arcane, both)
 	w.shows(id, done, "Available")
 }

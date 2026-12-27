@@ -173,8 +173,9 @@ func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) er
 			}
 			return nil
 		}
-		// A scan may still omit a whole season after a removal.
-		arrived = arrived && len(lost) == 0
+		// A later season's premiere does not change what must return.
+		arrived = len(lost) == 0
+		seasons = p.Delivered
 	}
 	switch p.State {
 	case partDone:
@@ -189,6 +190,11 @@ func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) er
 		case arrived:
 			if seen, err := j.canSee(ctx, key, any); err != nil || !seen {
 				return err
+			}
+			for _, season := range p.Delivered {
+				if !j.visible.complete(partKey{key.mediaType, key.version, season}, any) {
+					return nil
+				}
 			}
 			p.State, p.AnyFile, p.Only4K, p.View, p.Delivered = partDone, any, false, availableView, seasons
 		case p.Only4K && !j.library.facts.GetSettling():
