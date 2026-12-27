@@ -14,6 +14,22 @@ invitation.
 Bug fixes do not require a new issue. Describe the problem and how you verified
 the fix in the pull request. Link an existing issue if one covers the bug.
 
+## Two capabilities
+
+`request_router.v1` (`internal/router`) fulfills requests for Silo's built-in
+request system. `request_system.v1` (`internal/requests`) runs requests itself.
+Both use `internal/arr` to talk to Radarr and Sonarr.
+
+- Keep the plugin ID, the capability IDs `arr` and `requests`, and setting keys
+  unchanged. Silo stores connections, requests, and settings under them.
+- Changes in `internal/arr` can affect both capabilities. Router tests must pass
+  unchanged unless the change is meant for the router.
+- `internal/arr/arrtest` provides fake Radarr and Sonarr servers. Before adding
+  another Radarr or Sonarr call to the fakes, check it in their source.
+- A Silo server that does not support `request_system.v1` rejects the whole
+  plugin. Release the first version that includes `request_system.v1` only after
+  a Silo release supports it.
+
 ## Release
 
 Maintainers cut releases. Pushing a `v<semver>` tag runs

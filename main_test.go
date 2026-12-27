@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"slices"
 	"testing"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/config"
 	publicmanifest "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
 
 	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr"
@@ -62,8 +64,13 @@ func TestEmbeddedManifestLoads(t *testing.T) {
 	if m.GetPluginId() != "silo.requests.arr" {
 		t.Fatalf("plugin_id = %q", m.GetPluginId())
 	}
-	if len(m.GetCapabilities()) != 1 || m.GetCapabilities()[0].GetType() != "request_router.v1" {
-		t.Fatalf("expected one request_router.v1 capability, got %+v", m.GetCapabilities())
+	// Silo keeps connections and requests under these IDs.
+	var got []string
+	for _, c := range m.GetCapabilities() {
+		got = append(got, c.GetType()+"/"+c.GetId())
+	}
+	if want := []string{"request_router.v1/arr", "request_system.v1/requests"}; !slices.Equal(got, want) {
+		t.Fatalf("capabilities = %v, want %v", got, want)
 	}
 }
 
@@ -119,5 +126,32 @@ func TestManifestDeclaresDownloadProgress(t *testing.T) {
 	}
 	if !m.GetCapabilities()[0].GetRequestRouter().GetReportsDownloadProgress() {
 		t.Fatalf("request_router.reports_download_progress = false, want true")
+	}
+}
+
+func TestAPIKeysAreMarkedSecret(t *testing.T) {
+	m, err := publicmanifest.LoadWithChecksum(manifestJSON, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.GetGlobalConfigSchema()) != 4 {
+		t.Fatalf("%d settings, want 4", len(m.GetGlobalConfigSchema()))
+	}
+	for _, schema := range m.GetGlobalConfigSchema() {
+		var parsed struct {
+			Properties map[string]struct {
+				WriteOnly bool `json:"writeOnly"`
+			} `json:"properties"`
+		}
+		if err := json.Unmarshal([]byte(schema.GetJsonSchema()), &parsed); err != nil || !parsed.Properties["api_key"].WriteOnly {
+			t.Errorf("%s: the API key is not marked secret (%v)", schema.GetKey(), err)
+		}
+		// The saved key must not follow a changed address, and nothing is saved unchecked.
+		if !schema.GetCheckBeforeSave() || !slices.Equal(schema.GetDestinationFields(), []string{"url"}) {
+			t.Errorf("%s is saved without its checks", schema.GetKey())
+		}
+		if err := config.ValidateManifestGlobalValue(m, schema.GetKey(), map[string]any{}); err != nil {
+			t.Errorf("%s cannot be emptied: %v", schema.GetKey(), err)
+		}
 	}
 }

@@ -52,9 +52,12 @@ type Request struct {
 // the first EpisodeCount regular episodes airing on or after FirstAirDate;
 // without a date or count it is matched by Number.
 type SeasonDetail struct {
-	Number       int
-	FirstAirDate string // YYYY-MM-DD
-	EpisodeCount int
+	Number       int    `json:"number"`
+	FirstAirDate string `json:"first_air_date"` // YYYY-MM-DD
+	EpisodeCount int    `json:"episode_count"`
+	// LastAirDate is the last date Silo has for an episode of the season, if it
+	// lists them. Only orders use it.
+	LastAirDate string `json:"last_air_date,omitempty"`
 }
 
 // Instance is one resolved arr connection: generic host fields plus the parsed plugin_config.
