@@ -207,7 +207,7 @@ func (w *worker) client(in slot, found *service) (*arr.OrderClient, error) {
 	if err := w.down[in.key]; err != nil {
 		return nil, err
 	}
-	return arr.NewOrderClient(found.instance(in), w.now), nil
+	return arr.NewOrderClient(in.kind, found.Instance, w.now), nil
 }
 
 // markDown remembers a service that cannot be used. An answer about one title,

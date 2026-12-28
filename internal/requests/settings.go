@@ -110,45 +110,21 @@ type service struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
 
-	URL              string `json:"url"`
-	APIKey           string `json:"api_key"`
-	RootFolder       string `json:"root_folder"`
-	QualityProfileID int    `json:"quality_profile_id"`
-	Tags             []int  `json:"tags"`
-	SearchOnAdd      bool   `json:"search_on_add"`
-
-	MonitorMovies       bool   `json:"monitor_movies"`
-	MinimumAvailability string `json:"minimum_availability"`
-
-	Monitor          string `json:"monitor"`
-	SeriesType       string `json:"series_type"`
-	SeasonFolder     bool   `json:"season_folder"`
-	MetadataLanguage int    `json:"metadata_language"`
-
-	AnimeEnabled          bool   `json:"anime_enabled"`
-	AnimeRootFolder       string `json:"anime_root_folder"`
-	AnimeQualityProfileID int    `json:"anime_quality_profile_id"`
-	AnimeTags             []int  `json:"anime_tags"`
-
-	// fixedSeriesType: a rule chose the series type, for anime as well.
-	fixedSeriesType bool
+	arr.Instance
 }
 
-// newService holds what applies until an administrator chooses otherwise.
 func newService() service {
 	return service{
-		Version: standard, SearchOnAdd: true, MonitorMovies: true, MinimumAvailability: "released",
-		Monitor: arr.DefaultSeriesMonitorPolicy, SeriesType: "standard", SeasonFolder: true,
+		Version: standard,
+		Instance: arr.Instance{
+			SearchOnAdd: true, MonitorMovies: true, MinimumAvailability: "released",
+			Monitor: arr.DefaultSeriesMonitorPolicy, SeriesType: "standard", SeasonFolder: true,
+		},
 	}
 }
 
 func (s *service) complete() bool {
 	return s != nil && s.URL != "" && s.APIKey != "" && s.QualityProfileID > 0 && s.RootFolder != ""
-}
-
-// searches reports whether the service looks for what is added to it.
-func (s *service) searches(in slot) bool {
-	return s.SearchOnAdd && (in.kind == "sonarr" || s.MonitorMovies)
 }
 
 // address identifies the server an order went to. The scheme is left out, so
@@ -181,35 +157,6 @@ func checkAddress(raw string) string {
 		return "Enter only the address, without ? or #."
 	}
 	return ""
-}
-
-// instance is the service as the shared Radarr and Sonarr code takes it.
-func (s *service) instance(in slot) arr.Instance {
-	out := arr.Instance{
-		ID: in.key, Kind: in.kind, Enabled: true, BaseURL: s.URL, APIKeyRef: s.APIKey,
-		RootFolder: s.RootFolder, QualityProfileID: positive(s.QualityProfileID), Tags: s.Tags,
-		AnimeEnabled: s.AnimeEnabled, AnimeRootFolder: s.AnimeRootFolder,
-		AnimeQualityProfileID: positive(s.AnimeQualityProfileID), AnimeTags: s.AnimeTags,
-		FixedSeriesType: s.fixedSeriesType,
-	}
-	if in.kind == "radarr" {
-		out.Options = map[string]any{
-			"monitored": s.MonitorMovies, "search_on_add": s.SearchOnAdd, "minimum_availability": s.MinimumAvailability,
-		}
-		return out
-	}
-	out.Options = map[string]any{
-		"search_on_add": s.SearchOnAdd, "monitor": s.Monitor, "series_type": s.SeriesType,
-		"season_folder": s.SeasonFolder, "metadata_language": s.MetadataLanguage,
-	}
-	return out
-}
-
-func positive(n int) *int {
-	if n <= 0 {
-		return nil
-	}
-	return &n
 }
 
 // maxName bounds the name of a server in a list.

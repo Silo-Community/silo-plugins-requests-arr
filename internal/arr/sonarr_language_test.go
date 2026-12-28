@@ -1,12 +1,12 @@
 package arr
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // sonarrV5Languages answers Sonarr v5's language list: the placeholder Any and
@@ -33,12 +33,8 @@ func (f *fakeSonarrV5) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(f.settings))
 	case r.URL.Path == "/api/v3/language":
 		_, _ = w.Write([]byte(sonarrV5Languages))
-	case r.URL.Path == "/api/v3/rootfolder":
-		_, _ = w.Write([]byte(`[{"path":"/tv","accessible":true}]`))
 	case r.URL.Path == "/api/v3/qualityprofile":
 		_, _ = w.Write([]byte(`[{"id":3,"name":"HD-1080p"}]`))
-	case r.URL.Path == "/api/v3/tag":
-		_, _ = w.Write([]byte(`[]`))
 	case r.URL.Path == "/api/v3/series" && r.Method == http.MethodGet:
 		_, _ = w.Write([]byte(`[]`))
 	case r.URL.Path == "/api/v3/series/lookup":
@@ -48,54 +44,51 @@ func (f *fakeSonarrV5) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`[{"title":"Game of Thrones","tvdbId":121361,"titleSlug":"game-of-thrones"}]`))
 	case r.URL.Path == "/api/v3/series" && r.Method == http.MethodPost:
 		if err := json.NewDecoder(r.Body).Decode(&f.posted); err != nil {
-			f.t.Fatalf("decode posted series: %v", err)
+			f.t.Errorf("decode posted series: %v", err)
 		}
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"id":24,"tvdbId":121361}`))
 	default:
-		f.t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		f.t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
 	}
 }
 
-func submitV5Series(t *testing.T, handler http.Handler, options map[string]any) error {
+func addSeries(t *testing.T, handler http.Handler, language int) error {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	defer server.Close()
-	qualityProfileID := 3
-	tvdbID := 121361
-	_, err := NewSonarrClient(server.Client()).SubmitSeries(context.Background(), Request{
-		MediaType: MediaTypeSeries,
-		TVDBID:    &tvdbID,
-	}, Instance{
-		Kind:             "sonarr",
-		BaseURL:          server.URL,
-		APIKeyRef:        "sonarr-key",
-		RootFolder:       "/tv",
-		QualityProfileID: &qualityProfileID,
-		Options:          options,
-	})
-	return err
+	client := NewOrderClient("sonarr", Instance{
+		URL: server.URL, APIKey: "sonarr-key", RootFolder: "/tv",
+		QualityProfileID: 3, MetadataLanguage: language, Monitor: DefaultSeriesMonitorPolicy,
+	}, time.Now)
+	_, write, err := client.Plan(t.Context(), Order{TVDBID: 121361}, &OrderNote{})
+	if err != nil {
+		return err
+	}
+	if write == nil || write.Name != WriteAdd {
+		t.Fatal("expected a series add")
+	}
+	return write.Do(t.Context())
 }
 
 // Sonarr v5 adds a series through the v3 API in English unless told
 // otherwise, so the plugin names the connection's language, or else Sonarr's
 // preferred one.
-func TestSubmitSeriesSendsMetadataLanguageOnSonarrV5(t *testing.T) {
+func TestAddSeriesSendsMetadataLanguageOnSonarrV5(t *testing.T) {
 	cases := []struct {
 		name      string
-		options   map[string]any
+		language  int
 		wantID    float64
 		wantReads int
 	}{
-		{"preferred language", nil, 4, 1},
-		{"connection language", map[string]any{"metadata_language": float64(8)}, 8, 0},
-		{"connection language as text", map[string]any{"metadata_language": "8"}, 8, 0},
+		{"preferred language", 0, 4, 1},
+		{"connection language", 8, 8, 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeSonarrV5{t: t, settings: `{"preferredMetadataLanguage":4}`}
-			if err := submitV5Series(t, f, tc.options); err != nil {
-				t.Fatalf("SubmitSeries: %v", err)
+			if err := addSeries(t, f, tc.language); err != nil {
+				t.Fatalf("addSeries: %v", err)
 			}
 			language, _ := f.posted["language"].(map[string]any)
 			if language["id"] != tc.wantID {
@@ -110,9 +103,9 @@ func TestSubmitSeriesSendsMetadataLanguageOnSonarrV5(t *testing.T) {
 
 // A preference Sonarr cannot report must not quietly add the series in
 // English: the submission fails and Silo retries it.
-func TestSubmitSeriesFailsWhenPreferredLanguageUnreadable(t *testing.T) {
+func TestAddSeriesFailsWhenPreferredLanguageUnreadable(t *testing.T) {
 	f := &fakeSonarrV5{t: t}
-	err := submitV5Series(t, f, nil)
+	err := addSeries(t, f, 0)
 	if err == nil || !strings.Contains(err.Error(), "preferred metadata language") {
 		t.Fatalf("error = %v, want the preferred language read to fail", err)
 	}
@@ -122,35 +115,32 @@ func TestSubmitSeriesFailsWhenPreferredLanguageUnreadable(t *testing.T) {
 }
 
 // Sonarr v4 has no per-series language, so the add carries none.
-func TestSubmitSeriesSendsNoLanguageOnSonarrV4(t *testing.T) {
+func TestAddSeriesSendsNoLanguageOnSonarrV4(t *testing.T) {
 	f := &fakeSonarrV5{t: t}
-	if err := submitV5Series(t, sonarrV4(f.ServeHTTP), nil); err != nil {
-		t.Fatalf("SubmitSeries: %v", err)
+	if err := addSeries(t, sonarrV4(f.ServeHTTP), 0); err != nil {
+		t.Fatalf("addSeries: %v", err)
 	}
 	if _, ok := f.posted["language"]; ok {
 		t.Fatalf("posted language %v to Sonarr v4, want none", f.posted["language"])
 	}
 }
 
-func TestListSeriesIntegrationOptionsListsMetadataLanguages(t *testing.T) {
-	list := func(t *testing.T, handler http.Handler) []IntegrationLanguage {
+func TestListMetadataLanguages(t *testing.T) {
+	list := func(t *testing.T, handler http.Handler) []LanguageResource {
 		t.Helper()
 		server := httptest.NewServer(handler)
 		defer server.Close()
-		options, err := NewSonarrClient(server.Client()).ListSeriesIntegrationOptions(context.Background(), Instance{
-			Kind: "sonarr", BaseURL: server.URL, APIKeyRef: "sonarr-key",
-		})
+		options, err := ListMetadataLanguages(t.Context(), NewServiceClient(server.URL, "sonarr-key"))
 		if err != nil {
-			t.Fatalf("ListSeriesIntegrationOptions: %v", err)
+			t.Fatal(err)
 		}
-		return options.MetadataLanguages
+		return options
 	}
 
 	t.Run("v5", func(t *testing.T) {
-		// Sonarr's preferred language comes first so an empty choice keeps
-		// Sonarr's default; Any and Unknown are left out.
+		// Sonarr's preferred language comes first. Any and Unknown are left out.
 		got := list(t, &fakeSonarrV5{t: t, settings: `{"preferredMetadataLanguage":4}`})
-		want := []IntegrationLanguage{{4, "German"}, {1, "English"}, {8, "Japanese"}}
+		want := []LanguageResource{{4, "German"}, {1, "English"}, {8, "Japanese"}}
 		if len(got) != len(want) {
 			t.Fatalf("languages = %+v, want %+v", got, want)
 		}
@@ -165,5 +155,17 @@ func TestListSeriesIntegrationOptionsListsMetadataLanguages(t *testing.T) {
 		if got := list(t, sonarrV4(f.ServeHTTP)); len(got) != 0 {
 			t.Fatalf("languages = %+v, want none from Sonarr v4", got)
 		}
+	})
+}
+
+// sonarrV4 serves a Sonarr v4 fake: like Sonarr v4, it answers 404 for the v5
+// API it does not have and passes every other request to handler.
+func sonarrV4(handler http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v5/") {
+			http.NotFound(w, r)
+			return
+		}
+		handler(w, r)
 	})
 }

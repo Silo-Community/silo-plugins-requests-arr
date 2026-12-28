@@ -1,16 +1,10 @@
 # Sonarr & Radarr Requests
 
-A Silo plugin (`silo.requests.arr`) for movie and series requests with Sonarr
-and Radarr. Choose how to use it in Silo under **Settings > Requests**:
+Sonarr & Radarr Requests (`silo.requests.arr`) runs movie and series requests
+in Silo. Update Silo to a version that supports `request_system.v1` before
+installing this version of the plugin.
 
-| Run requests with | What the plugin does | Servers |
-| --- | --- | --- |
-| [Sonarr & Radarr Requests](#run-requests-with-the-plugin) | Runs requests itself: the form, ordering, and status people see | One Standard and one 4K server each for Radarr and Sonarr, plus extra servers for [rules](#rules-and-more-servers) |
-| [Silo (built in)](#fulfill-requests-for-silos-built-in-system) | Orders what Silo's built-in system approved | Multiple connections, chosen by Silo's routing rules |
-
-Running requests with the plugin requires a Silo server that supports `request_system.v1`, which no released server includes yet, and older servers cannot install or load a plugin version that declares it. Rules also require a Silo server with rule support, and without it every request goes to the main servers. Updating preserves existing configured built-in integrations and any previous request system choice until you switch under **Run requests with**. When a server has no configured built-in servers and no previous selection, Silo automatically switches to this plugin once it is the only installed request plugin and reports ready after you configure it on the plugin page or under **Settings > Requests**.
-
-## Run requests with the plugin
+## How requests work
 
 People can request movies, series, or specific seasons in any Silo app. The
 plugin sends requests to Radarr or Sonarr and tracks them until they arrive in
@@ -36,17 +30,30 @@ and which requests need approval.
   files are missing, it turns on monitoring and searches. It never changes a
   title's quality profile.
 
+Whole-series requests wait when Silo reports episode metadata gaps, and the
+plugin counts only playable episodes visible to the requester. When
+importing existing settings, blank optional selections stay unset and leave
+server defaults unchanged.
+
 ### Set it up
 
 1. Install or update the plugin.
 2. Open **Settings > Requests** and choose Sonarr & Radarr Requests under **Run
    requests with**.
-3. On the same page, open **Radarr** or **Sonarr** under **Plugin settings**.
-   Enter the address and API key, then select **Check connection**. Choose a
-   quality profile and root folder, then save. Connections added for Silo's
-   built-in system are separate and not used here.
-4. To offer 4K, add a separate 4K Radarr or 4K Sonarr server. Each server can
+3. To reuse settings from an older version of Silo, select **Import existing
+   settings** when confirming the switch. Silo copies enabled servers and their
+   API keys when the plugin has no settings yet.
+4. To configure a server yourself, open **Radarr** or **Sonarr** under **Plugin
+   settings**. Enter the address and API key, then select **Check connection**.
+   Choose a quality profile and root folder, then save.
+5. To offer 4K, add a separate 4K Radarr or 4K Sonarr server. Each server can
    hold a title only once, so one cannot serve both versions.
+
+The import follows your saved routing mode. Standard copies the main servers
+and skips paused rules. In Advanced, **Everything else** selects the main
+servers, and compatible rules keep their order, conditions, and overrides. If
+a rule uses an unsupported override, such as a different monitoring policy,
+the import stops without copying any settings.
 
 If you change a server's address, you must enter its API key again.
 
@@ -56,10 +63,10 @@ this when you save and again before ordering. If a profile no longer matches,
 the request notifies approvers and resumes automatically once the profile is
 fixed.
 
-Each server has the same options as a built-in system connection: tags, search
-right away, minimum availability, series type, season folders, metadata
-language, whole-series monitoring policy, and anime overrides. Turning
-**Monitor movies** off adds movies unmonitored without searching.
+Server options include tags, search right away, minimum availability, series
+type, season folders, metadata language, whole-series monitoring policy, and
+anime overrides. Turning **Monitor movies** off adds movies unmonitored
+without searching.
 
 For anime overrides, the plugin uses Silo's anime classification when known and falls back to the genres from Radarr or Sonarr otherwise. When a delivered regular season from a whole-series request is lost while other delivered seasons remain, the request reports which season was deleted and does not reorder it. If all delivered seasons disappear and a single partial or hidden copy returns, the request stays removed until each delivered season returns with complete, visible media.
 
@@ -118,115 +125,6 @@ request notifies approvers and sends nothing.
 If monitoring for a requested season is turned off in Sonarr, the plugin turns
 it back on once, in case another change undid it. If it is turned off again, the
 plugin leaves it off, and an administrator can try again.
-
-### What it does not do yet
-
-- It does not take over requests made with Silo's built-in system or another
-  plugin.
-- It does not take over the servers and routing rules of Silo's built-in system.
-
-## Fulfill requests for Silo's built-in system
-
-In this mode, the plugin fulfills Silo movie and series requests against one or
-more Sonarr or Radarr instances. It implements the `request_router.v1`
-capability from the Silo plugin SDK, letting Silo route an approved request to
-the right instance (HD vs. 4K, anime overrides, and per-instance root folder,
-quality profile, and tags) and trigger the add and search.
-
-This mode is stateless and stores nothing. Silo supplies all credentials and
-per-connection configuration (service endpoint, API key, root folder, quality
-profile, tags, default/4K/anime flags, etc.) on every call.
-
-### Season requests
-
-The plugin declares `supports_seasons`, so Silo can send it a series request
-that names seasons, including a request for the seasons a series in the
-library is missing.
-
-Silo uses TMDB season numbers. Sonarr sometimes splits one TMDB season
-across several seasons or groups several into one.
-
-When Silo supplies a first air date and episode count, the plugin looks for
-the premiere on that date, then the following day, then the previous day
-if that episode starts a Sonarr season. Without a match or both pieces of
-information, it uses the season number. Specials always use season 0.
-
-Starting at the premiere, the plugin counts the requested number of
-regular episodes in air date order. It uses a season search when the
-request covers a full Sonarr season. For part of a season, it monitors
-only the matched episodes and searches for those still missing. For
-example, if a 60-episode request spans three Sonarr seasons of 24 episodes,
-the plugin selects the first two seasons and the first 12 episodes of
-the third. People still request seasons in Silo.
-
-- For a new series, the plugin leaves future seasons unmonitored. When
-  matching by date, it waits up to 20 seconds for Sonarr to finish adding
-  the series before it sets monitoring and runs any searches.
-- If Sonarr is still adding the series and no target succeeded, Silo can
-  retry the submission. When another quality already succeeded, an admin
-  may need to retry the failed quality.
-- Existing series keep their other monitoring settings. The plugin skips
-  searches for complete seasons and honors the connection's search setting.
-- Only the selected seasons and episodes count toward progress and completion.
-  If Sonarr later lists a missing, aired episode that it isn't monitoring,
-  the plugin flags the target for an admin to retry.
-
-The connection's Monitor policy applies only to whole-series requests. Radarr
-ignores seasons.
-
-### Download progress
-
-The plugin declares `reports_download_progress` and reports how far a
-request's downloads are while they sit in the Sonarr or Radarr queue: a phase
-(waiting, downloading, paused, stalled, importing, or import blocked), the
-size and bytes left, and the latest estimated completion time. It reads the
-same queue the plugin already checks for the request's status, so it needs no
-settings.
-
-- A season pack counts once, although Sonarr lists it under every episode.
-- A season request counts only downloads for the selected seasons and episodes.
-- While any of a request's downloads has no known size yet, the size and bytes
-  left are reported as 0, so Silo shows no percentage rather than an
-  overstated one.
-- While any of a request's downloads has failed, no progress is reported for
-  it.
-
-### Failed downloads
-
-When Sonarr or Radarr reports one of a request's downloads as failed, the
-plugin reads the service's Redownload Failed setting (Settings > Download
-Clients > Failed Download Handling) to decide what Silo should do.
-
-- With it on, the default, the service blocklists the release and searches
-  for another, so the request stays in progress, with a message that the
-  download failed and the service is looking for another release.
-- With it off, nothing fetches the title again, so the plugin reports that
-  server's part of the request as failed, with the reason. Silo marks the
-  request failed, and an admin can retry it.
-- When the setting cannot be read, the plugin treats it as on, so a
-  transient error never fails a request.
-
-The setting is read only while a request has a failed download, so other
-status checks cost no extra call. A season request only considers failures
-for the selected seasons and episodes.
-
-### Metadata language (Sonarr v5)
-
-Sonarr v5 keeps a metadata language for each series and fetches its titles
-and descriptions in that language. A Sonarr connection's Metadata language
-picks the language for the series the plugin adds, and a route can override
-it.
-
-- Without a choice, a new series gets Sonarr's own preferred metadata
-  language (Settings > Metadata Source). Sonarr v5 would otherwise add it in
-  English.
-- The admin form lists Sonarr's preferred language first and fills an empty
-  choice with it.
-- If Sonarr's preferred language cannot be read, the add fails and Silo
-  retries it, rather than adding the series in English.
-- A series Sonarr already has keeps its language.
-- Sonarr v4 has no per-series language: the setting offers no choices there
-  and the plugin sends none.
 
 ## Build
 

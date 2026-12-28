@@ -31,6 +31,7 @@ type Host interface {
 type Server struct {
 	pluginv1.UnimplementedRequestSystemServer
 	pluginv1.UnimplementedRequestRulesServer
+	pluginv1.UnimplementedRequestImportServer
 	// host returns nil until Silo has connected.
 	host     func() Host
 	now      func() time.Time

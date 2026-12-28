@@ -47,13 +47,11 @@ func sonarrWith(t *testing.T, series arrtest.Series) (*arrtest.Sonarr, *OrderCli
 	now := func() time.Time { return today }
 	sonarr := arrtest.NewSonarr(t, now, series)
 	sonarr.Put(series)
-	profile := arrtest.ProfileHD
-	return sonarr, NewOrderClient(Instance{Kind: "sonarr", BaseURL: sonarr.URL, APIKeyRef: arrtest.Key, RootFolder: arrtest.Folder, QualityProfileID: &profile}, now)
+	return sonarr, NewOrderClient("sonarr", Instance{URL: sonarr.URL, APIKey: arrtest.Key, RootFolder: arrtest.Folder, QualityProfileID: arrtest.ProfileHD, SearchOnAdd: true}, now)
 }
 
 func seasonOrder(details []SeasonDetail, seasons ...int) Order {
-	tvdb := 7
-	return Order{Request: Request{MediaType: MediaTypeSeries, TMDBID: 8, TVDBID: &tvdb, Seasons: seasons, SeasonDetails: details}}
+	return Order{TMDBID: 8, TVDBID: 7, Seasons: seasons, SeasonDetails: details}
 }
 
 func TestWhereASeasonIs(t *testing.T) {

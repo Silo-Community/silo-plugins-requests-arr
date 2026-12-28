@@ -162,20 +162,38 @@ func TestNoSeasonsLeft(t *testing.T) {
 	}
 }
 
-// The season page names the season. An app leaves an emptied field out, so the
-// answer would still be that season.
+// The host has already checked the season on the catalog card. Only the
+// version remains to be chosen, even when there are other seasons available.
 func TestSeasonsNamedByTheApp(t *testing.T) {
 	w := newWorld(t)
+	w.inLibrary(arcane, seriesFacts(season(2, 1080)))
 	for _, listed := range [][]*pluginv1.RequestTitleSeason{arcaneSeasons(), nil} {
 		req := create(arcane, 2)
 		req.TitleSeasons, req.Preview = listed, true
-		seasons := field(w.act(alice, req).GetForm(), fieldSeasons)
-		if got := stringsOf(seasons.GetDefaultValue()); !slices.Equal(got, []string{"2"}) {
-			t.Errorf("chosen = %v, want season 2", got)
+		form := w.act(alice, req).GetForm()
+		versions := field(form, fieldVersions)
+		if field(form, fieldSeasons) != nil || versions.GetReloads() {
+			t.Errorf("app-selected seasons are editable: %v", form)
 		}
-		if !seasons.GetRequired() || strings.Contains(seasons.GetHelp(), "whole series") {
-			t.Errorf("the field can be emptied: %v", seasons)
+		if got := options(form, fieldVersions); !slices.Equal(got, []string{"Standard (Already in your library)", "4K"}) ||
+			!slices.Equal(stringsOf(versions.GetDefaultValue()), []string{uhd}) {
+			t.Errorf("wrong versions for season 2: %v", versions)
 		}
+	}
+	req := create(arcane, 2)
+	req.TitleSeasons = arcaneSeasons()
+	req.Values = values(fieldVersions, anys(uhd), fieldSeasons, anys("1"))
+	if w.act(alice, req).GetRefused() == nil {
+		t.Fatal("a form value replaced the season chosen on the card")
+	}
+	req.Values = values(fieldVersions, anys(uhd))
+	result := w.act(alice, req)
+	if result.GetDone() == nil || !slices.Equal(w.record(result.GetDone().GetRecordIds()[0]).Seasons, []int32{2}) {
+		t.Fatalf("season 2 was not requested: %v", result)
+	}
+	req.Preview, req.Values = true, nil
+	if got := w.act(bob, req).GetRefused().GetCode(); got != requestsystem.RefusedRequested {
+		t.Errorf("season 2 has no versions left, got %q", got)
 	}
 }
 

@@ -370,3 +370,33 @@ func (f *seasonFinder) startsNext(number, season int) bool {
 	from, to := f.bounds(f.after(season))
 	return ok && start >= from && start < to && start-from <= countSlack
 }
+
+// inAirDateOrder returns the regular episodes that have an air date, sorted.
+func inAirDateOrder(episodes []episodeResource) []episodeResource {
+	var aired []episodeResource
+	for _, e := range episodes {
+		if e.SeasonNumber > 0 && e.AirDate != "" {
+			aired = append(aired, e)
+		}
+	}
+	slices.SortFunc(aired, func(a, b episodeResource) int {
+		return cmp.Or(cmp.Compare(a.AirDate, b.AirDate), cmp.Compare(a.SeasonNumber, b.SeasonNumber),
+			cmp.Compare(a.EpisodeNumber, b.EpisodeNumber))
+	})
+	return aired
+}
+
+// Prefer an exact date. A time zone can move the premiere by one day,
+// but the previous day's finale must not start a new season request.
+func premiereIndex(aired []episodeResource, first time.Time) int {
+	for _, offset := range []int{0, 1, -1} {
+		date := first.AddDate(0, 0, offset).Format(time.DateOnly)
+		i, found := slices.BinarySearchFunc(aired, date, func(e episodeResource, date string) int {
+			return cmp.Compare(e.AirDate, date)
+		})
+		if found && (offset >= 0 || aired[i].EpisodeNumber == 1) {
+			return i
+		}
+	}
+	return -1
+}
