@@ -1,11 +1,14 @@
 package requests
 
 import (
+	"os"
 	"slices"
 	"strings"
 	"testing"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/config"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 
@@ -20,6 +23,14 @@ func (w *world) importPlan(req *pluginv1.PlanRequestImportRequest, urls map[stri
 	if err != nil || plan.GetProblem() != "" || len(plan.GetConnections()) != len(urls) {
 		w.t.Fatalf("import: %v (%v)", plan, err)
 	}
+	raw, err := os.ReadFile("../../manifest.json")
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	schema, err := manifest.LoadWithChecksum(raw, "")
+	if err != nil {
+		w.t.Fatal(err)
+	}
 	var entries []*pluginv1.ConfigEntry
 	for _, c := range plan.GetConnections() {
 		m := c.GetValues().AsMap()
@@ -27,6 +38,9 @@ func (w *world) importPlan(req *pluginv1.PlanRequestImportRequest, urls map[stri
 			w.t.Fatal("the plan supplied its own address or API key")
 		}
 		m["url"], m["api_key"] = urls[c.GetConnectionId()], arrtest.Key
+		if err := config.ValidateManifestGlobalValue(schema, c.GetKey(), m); err != nil {
+			w.t.Fatal(err)
+		}
 		value, err := structpb.NewStruct(m)
 		if err != nil {
 			w.t.Fatal(err)
@@ -70,7 +84,7 @@ func builtIn(id, kind string, extra ...any) *pluginv1.ImportConnection {
 func TestImportStandardUsesTheOnlyServersAndKeepsAnimeNumbering(t *testing.T) {
 	w := newWorld(t)
 	w.importPlan(&pluginv1.PlanRequestImportRequest{Connections: []*pluginv1.ImportConnection{
-		builtIn("hd", "radarr", "url", "ignored", "api_key", "ignored", "search_on_add", false, "tags", []any{7}),
+		builtIn("hd", "radarr", "url", "ignored", "api_key", "ignored", "search_on_add", false, "quality_profile_id", "1", "tags", []any{"7"}),
 		builtIn("uhd", "radarr", "is_4k", true, "quality_profile_id", arrtest.ProfileUHD),
 		builtIn("tv", "sonarr", "monitor", "future", "season_folder", false, "anime_enabled", true, "anime_root_folder", "/inactive"),
 	}}, map[string]string{"hd": w.radarr.URL, "uhd": w.radarr4.URL, "tv": w.sonarr.URL})
@@ -93,7 +107,7 @@ func TestImportAdvancedRoutesOrdersToTheRightServers(t *testing.T) {
 	}, Routes: []*pluginv1.ImportRoute{
 		{Id: "family", MediaType: movie, Hd: &pluginv1.ImportDestination{ConnectionId: "other", Overrides: values("tags", []any{7}, "minimum_availability", "announced")}, SkipUhd: true},
 		{Id: "same", MediaType: movie, Hd: &pluginv1.ImportDestination{ConnectionId: "main"}},
-		{Id: "rest", MediaType: movie, Fallback: true, Hd: &pluginv1.ImportDestination{ConnectionId: "main", Overrides: values("minimum_availability", "announced")}, Uhd: &pluginv1.ImportDestination{ConnectionId: "4k"}},
+		{Id: "rest", MediaType: movie, Fallback: true, Hd: &pluginv1.ImportDestination{ConnectionId: "main", Overrides: values("minimum_availability", "announced")}, Uhd: &pluginv1.ImportDestination{ConnectionId: "4k", Overrides: values("tags", []any{"7"})}},
 	}}
 	before := proto.CloneOf(req)
 	rules := w.importPlan(req, map[string]string{"main": w.radarr.URL, "4k": w.radarr4.URL, "other": extra.URL})
@@ -103,6 +117,9 @@ func TestImportAdvancedRoutesOrdersToTheRightServers(t *testing.T) {
 	current := w.plugin.current()
 	if current["radarr"].URL != w.radarr.URL || current["radarr"].AnimeEnabled || current["radarr"].MinimumAvailability != "announced" {
 		t.Fatal("Everything else did not become the main server with its own settings")
+	}
+	if !slices.Equal(current["radarr_4k"].Tags, []int{7}) {
+		t.Fatal("lost fallback tags")
 	}
 	if readRoute(standard, "", rules[1].Values).Availability != "released" {
 		t.Fatal("Everything else changed a different rule")
@@ -141,10 +158,33 @@ func TestImportAnimeRuleAndConditional4K(t *testing.T) {
 func TestImportAdvancedWithoutRoutesRetainsLegacyAnimeOverrides(t *testing.T) {
 	w := newWorld(t)
 	w.importPlan(&pluginv1.PlanRequestImportRequest{Advanced: true, Connections: []*pluginv1.ImportConnection{
-		builtIn("tv", "sonarr", "is_default", true, "anime_enabled", true, "anime_quality_profile_id", 1, "anime_tags", []any{7}),
+		builtIn("tv", "sonarr", "is_default", true, "metadata_language", "0", "anime_enabled", true, "anime_quality_profile_id", "1", "anime_tags", []any{"7"}),
 	}}, map[string]string{"tv": w.sonarr.URL})
 	if tv := w.plugin.current()["sonarr"]; !tv.AnimeEnabled || tv.AnimeQualityProfileID != 1 || !slices.Equal(tv.AnimeTags, []int{7}) {
 		t.Fatal("the original server's anime settings were lost")
+	}
+}
+
+// The old form saved some selections as strings. Everything else becomes
+// typed server settings, but a rule on that same server keeps its own choices.
+func TestImportSavedSelectionsOnFallback(t *testing.T) {
+	w := newWorld(t)
+	main := builtIn("main", "radarr", "quality_profile_id", "1", "tags", []any{"7"})
+	rules := w.importPlan(&pluginv1.PlanRequestImportRequest{
+		Advanced: true, Connections: []*pluginv1.ImportConnection{main},
+		Routes: []*pluginv1.ImportRoute{
+			{Id: "same", MediaType: movie, Hd: &pluginv1.ImportDestination{ConnectionId: "main"}},
+			{Id: "rest", MediaType: movie, Fallback: true, Hd: &pluginv1.ImportDestination{
+				ConnectionId: "main", Overrides: values("quality_profile_id", "1", "tags", []any{}),
+			}},
+		},
+	}, map[string]string{"main": w.radarr.URL})
+	server := w.plugin.current()["radarr"]
+	if server.QualityProfileID != arrtest.ProfileHD || len(server.Tags) != 0 {
+		t.Fatal("fallback settings changed")
+	}
+	if r := readRoute(standard, "", rules[0].Values); r.Profile != arrtest.ProfileHD || !slices.Equal(r.Tags, []int{7}) {
+		t.Fatal("the other rule lost the server's original settings")
 	}
 }
 
@@ -153,6 +193,19 @@ func TestImportRefusesAmbiguousOrUnsupportedRoutingWithoutPartialSettings(t *tes
 	dest := &pluginv1.ImportDestination{ConnectionId: "hd"}
 	fallback := &pluginv1.ImportRoute{Id: "rest", MediaType: movie, Fallback: true, Hd: dest}
 	for name, req := range map[string]*pluginv1.PlanRequestImportRequest{
+		"unknown tier":              {Connections: []*pluginv1.ImportConnection{builtIn("bad", "radarr", "is_4k", "unknown")}},
+		"missing folder":            {Connections: []*pluginv1.ImportConnection{builtIn("bad", "sonarr", "root_folder", nil)}},
+		"invalid metadata language": {Connections: []*pluginv1.ImportConnection{builtIn("bad", "sonarr", "metadata_language", "wrong")}},
+		"fractional profile":        {Connections: []*pluginv1.ImportConnection{builtIn("bad", "radarr", "quality_profile_id", 1.9)}},
+		"bad tag":                   {Connections: []*pluginv1.ImportConnection{builtIn("bad", "radarr", "tags", []any{"7", "bad"})}},
+		"malformed anime profile":   {Advanced: true, Connections: []*pluginv1.ImportConnection{builtIn("bad", "sonarr", "is_default", true, "anime_enabled", true, "anime_quality_profile_id", "wrong")}},
+		"bad fallback tag": {Advanced: true, Connections: []*pluginv1.ImportConnection{hd}, Routes: []*pluginv1.ImportRoute{
+			{Id: "rest", MediaType: movie, Fallback: true, Hd: &pluginv1.ImportDestination{ConnectionId: "hd", Overrides: values("tags", []any{0})}},
+		}},
+		"cannot clear fallback tags on another rule": {Advanced: true, Connections: []*pluginv1.ImportConnection{hd}, Routes: []*pluginv1.ImportRoute{
+			{Id: "same", MediaType: movie, Hd: dest},
+			{Id: "rest", MediaType: movie, Fallback: true, Hd: &pluginv1.ImportDestination{ConnectionId: "hd", Overrides: values("tags", []any{"7"})}},
+		}},
 		"two standard servers": {Connections: []*pluginv1.ImportConnection{hd, builtIn("other", "radarr")}},
 		"only 4K":              {Connections: []*pluginv1.ImportConnection{builtIn("uhd", "radarr", "is_4k", true)}},
 		"wrong tier":           {Advanced: true, Connections: []*pluginv1.ImportConnection{hd}, Routes: []*pluginv1.ImportRoute{{MediaType: movie, Fallback: true, Hd: dest, Uhd: dest}}},

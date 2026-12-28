@@ -45,18 +45,21 @@ func (*Server) PlanImport(_ context.Context, req *pluginv1.PlanRequestImportRequ
 	}
 	for _, c := range req.GetConnections() {
 		cfg := c.GetConfig().AsMap()
+		if !normalizeSwitches(cfg, "is_4k", "is_default_4k", "is_default") {
+			return refuse("The saved server settings could not be imported.")
+		}
 		media := map[string]string{"radarr": movie, "sonarr": series}[stringOption(cfg, "service_kind", "")]
 		if media == "" || len(c.GetSupportedMediaTypes()) > 0 && !slices.Contains(c.GetSupportedMediaTypes(), media) {
 			return refuse("A saved Radarr or Sonarr server has an incompatible media type and cannot be imported.")
 		}
 		version, defaultKey := standard, "is_default"
-		if boolOption(cfg, "is_4k", false) || boolOption(cfg, "is_default_4k", false) {
+		if cfg["is_4k"] == true || cfg["is_default_4k"] == true {
 			version, defaultKey = uhd, "is_default_4k"
 		}
 		target := slotFor(media, version)
 		// Standard picks the sole server of each tier. Advanced uses the
 		// router's old default flags only for types with no routing rules.
-		main := !req.GetAdvanced() || boolOption(cfg, defaultKey, false)
+		main := !req.GetAdvanced() || cfg[defaultKey] == true
 		if r := fallback[media]; r != nil {
 			main = c.GetId() == destination(r, version).GetConnectionId()
 		}
@@ -86,6 +89,9 @@ func (*Server) PlanImport(_ context.Context, req *pluginv1.PlanRequestImportRequ
 					values[k] = v
 				}
 			}
+		}
+		if !normalizeSettings(values) {
+			return refuse("The saved server settings could not be imported.")
 		}
 		encoded, err := structpb.NewStruct(values)
 		if err != nil {
@@ -166,21 +172,23 @@ func destination(r *pluginv1.ImportRoute, version string) *pluginv1.ImportDestin
 func importSettings(cfg map[string]any, media string, advanced, routed bool) map[string]any {
 	defaults := newService()
 	values := map[string]any{
-		"root_folder":        cfg["root_folder"],
-		"quality_profile_id": intOption(cfg, "quality_profile_id", 0),
-		"search_on_add":      boolOption(cfg, "search_on_add", defaults.SearchOnAdd),
+		"root_folder":        stringOption(cfg, "root_folder", ""),
+		"quality_profile_id": cfg["quality_profile_id"],
+		"search_on_add":      defaults.SearchOnAdd,
 		"tags":               []any{},
-	}
-	if cfg["tags"] != nil {
-		values["tags"] = cfg["tags"]
 	}
 	if media == series {
 		values["monitor"] = stringOption(cfg, "monitor", defaults.Monitor)
 		values["series_type"] = stringOption(cfg, "series_type", defaults.SeriesType)
-		values["season_folder"] = boolOption(cfg, "season_folder", defaults.SeasonFolder)
-		values["metadata_language"] = intOption(cfg, "metadata_language", 0)
+		values["season_folder"] = defaults.SeasonFolder
+		values["metadata_language"] = 0
 	} else {
 		values["minimum_availability"] = stringOption(cfg, "minimum_availability", defaults.MinimumAvailability)
+	}
+	for _, key := range []string{"tags", "search_on_add", "season_folder", "metadata_language"} {
+		if _, used := values[key]; used && cfg[key] != nil {
+			values[key] = cfg[key]
+		}
 	}
 	if advanced && !routed {
 		for _, k := range []string{"anime_enabled", "anime_root_folder", "anime_quality_profile_id", "anime_tags"} {
@@ -216,8 +224,8 @@ func (s importServer) setRule(fields, overrides map[string]any, fallback *plugin
 		var value any
 		switch k {
 		case "quality_profile_id":
-			id, err := strconv.Atoi(fmt.Sprint(raw))
-			if err != nil || id <= 0 {
+			id := savedID(raw)
+			if id <= 0 {
 				return false
 			}
 			setting, value = setProfile, strconv.Itoa(id)
@@ -234,8 +242,8 @@ func (s importServer) setRule(fields, overrides map[string]any, fallback *plugin
 			}
 			tags := make([]any, len(ids))
 			for i, v := range ids {
-				id, err := strconv.Atoi(fmt.Sprint(v))
-				if err != nil || id <= 0 {
+				id := savedID(v)
+				if id <= 0 {
 					return false
 				}
 				tags[i] = strconv.Itoa(id)
@@ -261,21 +269,23 @@ func (s importServer) setRule(fields, overrides map[string]any, fallback *plugin
 	return true
 }
 
-func boolOption(options map[string]any, key string, fallback bool) bool {
-	value, ok := options[key]
-	if !ok {
-		return fallback
-	}
-	switch typed := value.(type) {
-	case bool:
-		return typed
-	case string:
-		parsed, err := strconv.ParseBool(strings.TrimSpace(typed))
-		if err == nil {
-			return parsed
+func normalizeSwitches(values map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		if raw, found := values[key]; found {
+			switch v := raw.(type) {
+			case bool:
+			case string:
+				b, err := strconv.ParseBool(strings.TrimSpace(v))
+				if err != nil {
+					return false
+				}
+				values[key] = b
+			default:
+				return false
+			}
 		}
 	}
-	return fallback
+	return true
 }
 
 func stringOption(options map[string]any, key, fallback string) string {
@@ -289,18 +299,54 @@ func stringOption(options map[string]any, key, fallback string) string {
 	return fallback
 }
 
-// intOption reads an integer option. Config values arrive as JSON numbers
-// (float64); admin forms may store a select's choice as its string value.
-func intOption(options map[string]any, key string, fallback int) int {
-	switch typed := options[key].(type) {
-	case float64:
-		return int(typed)
-	case int:
-		return typed
-	case string:
-		if parsed, err := strconv.Atoi(strings.TrimSpace(typed)); err == nil {
-			return parsed
+// The old form could store select values as strings. Normalize them after
+// applying Everything else so the final server settings match the manifest.
+func normalizeSettings(values map[string]any) bool {
+	for key, raw := range values {
+		switch key {
+		case "quality_profile_id", "anime_quality_profile_id", "metadata_language":
+			id := savedID(raw)
+			if id < 0 || key == "quality_profile_id" && id == 0 {
+				return false
+			}
+			values[key] = id
+		case "tags", "anime_tags":
+			ids, ok := raw.([]any)
+			if !ok {
+				return false
+			}
+			for i, tag := range ids {
+				id := savedID(tag)
+				if id <= 0 {
+					return false
+				}
+				ids[i] = id
+			}
+		case "search_on_add", "season_folder", "anime_enabled":
+			continue
+		default:
+			if _, ok := raw.(string); !ok {
+				return false
+			}
 		}
 	}
-	return fallback
+	return values["root_folder"] != "" && normalizeSwitches(values, "search_on_add", "season_folder", "anime_enabled")
+}
+
+// Zero means "use the server default" for some selectors. Never round an
+// invalid ID to a different choice.
+func savedID(raw any) int {
+	switch v := raw.(type) {
+	case float64:
+		if float64(int(v)) == v {
+			return int(v)
+		}
+	case int:
+		return v
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && int(float64(n)) == n {
+			return n
+		}
+	}
+	return -1
 }
