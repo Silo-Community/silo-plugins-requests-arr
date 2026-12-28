@@ -1019,6 +1019,9 @@ func TestRequesterLosesAccessBeforeTheOrder(t *testing.T) {
 	w.host.grants[alice]["request"] = 0
 	w.pass(12 * 24 * time.Hour)
 	w.shows(id, ended, "Stopped")
+	if !w.record(id).GetFailed() {
+		t.Error("losing permission appeared as a cancellation")
+	}
 	if got := w.radarr.Commands(); len(got) != 0 {
 		t.Errorf("searched for someone who may not request: %v", got)
 	}
