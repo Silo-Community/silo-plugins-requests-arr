@@ -165,6 +165,47 @@ func TestImportAdvancedWithoutRoutesRetainsLegacyAnimeOverrides(t *testing.T) {
 	}
 }
 
+func TestImportBlankOptionalSelections(t *testing.T) {
+	w := newWorld(t)
+	w.importPlan(&pluginv1.PlanRequestImportRequest{Advanced: true, Connections: []*pluginv1.ImportConnection{
+		builtIn("tv", "sonarr", "is_default", true, "metadata_language", "", "anime_enabled", true, "anime_quality_profile_id", ""),
+	}}, map[string]string{"tv": w.sonarr.URL})
+	tv := w.plugin.current()["sonarr"]
+	if tv.MetadataLanguage != 0 || !tv.AnimeEnabled || tv.AnimeQualityProfileID != 0 || tv.QualityProfileID != arrtest.ProfileHD {
+		t.Fatal("blank optional selections changed the server defaults")
+	}
+}
+
+// The request_routes migration copied the optional anime profile verbatim.
+func TestImportMigratedAnimeProfile(t *testing.T) {
+	for name, profile := range map[string]any{"blank": "", "zero": 0, "text zero": "0"} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			req := &pluginv1.PlanRequestImportRequest{
+				Advanced: true, Connections: []*pluginv1.ImportConnection{
+					builtIn("tv", "sonarr", "is_default", true, "anime_enabled", true, "anime_quality_profile_id", profile),
+				},
+				Routes: []*pluginv1.ImportRoute{
+					{Id: "anime-series", MediaType: series, Hd: &pluginv1.ImportDestination{
+						ConnectionId: "tv", Overrides: values("series_type", "anime", "quality_profile_id", profile),
+					}},
+					{Id: "fallback-series", MediaType: series, Fallback: true, Hd: &pluginv1.ImportDestination{ConnectionId: "tv"}},
+				},
+			}
+			rules := w.importPlan(req, map[string]string{"tv": w.sonarr.URL})
+			to := w.plugin.current().plan(series, rules).routes[standard]
+			if to.SeriesType != "anime" || to.Profile != 0 || to.apply(w.plugin.current()["sonarr"]).QualityProfileID != arrtest.ProfileHD {
+				t.Fatalf("lost anime numbering or standard profile: %+v", to)
+			}
+			// An edited rule with the same ID no longer proves inheritance.
+			req.Connections[0].Config.Fields["anime_quality_profile_id"] = structpb.NewNumberValue(1)
+			if resp, err := w.plugin.PlanImport(t.Context(), req); err != nil || resp.GetProblem() == "" || len(resp.GetConnections()) != 0 {
+				t.Fatalf("accepted an override that differs from the original selector: %v (%v)", resp, err)
+			}
+		})
+	}
+}
+
 // The old form saved some selections as strings. Everything else becomes
 // typed server settings, but a rule on that same server keeps its own choices.
 func TestImportSavedSelectionsOnFallback(t *testing.T) {
@@ -196,9 +237,14 @@ func TestImportRefusesAmbiguousOrUnsupportedRoutingWithoutPartialSettings(t *tes
 		"unknown tier":              {Connections: []*pluginv1.ImportConnection{builtIn("bad", "radarr", "is_4k", "unknown")}},
 		"missing folder":            {Connections: []*pluginv1.ImportConnection{builtIn("bad", "sonarr", "root_folder", nil)}},
 		"invalid metadata language": {Connections: []*pluginv1.ImportConnection{builtIn("bad", "sonarr", "metadata_language", "wrong")}},
-		"fractional profile":        {Connections: []*pluginv1.ImportConnection{builtIn("bad", "radarr", "quality_profile_id", 1.9)}},
-		"bad tag":                   {Connections: []*pluginv1.ImportConnection{builtIn("bad", "radarr", "tags", []any{"7", "bad"})}},
-		"malformed anime profile":   {Advanced: true, Connections: []*pluginv1.ImportConnection{builtIn("bad", "sonarr", "is_default", true, "anime_enabled", true, "anime_quality_profile_id", "wrong")}},
+		"blank required profile":    {Connections: []*pluginv1.ImportConnection{builtIn("bad", "sonarr", "quality_profile_id", "")}},
+		"zero required profile":     {Connections: []*pluginv1.ImportConnection{builtIn("bad", "sonarr", "quality_profile_id", 0)}},
+		"arbitrary zero override": {Advanced: true, Connections: []*pluginv1.ImportConnection{hd}, Routes: []*pluginv1.ImportRoute{
+			{Id: "custom", MediaType: movie, Hd: &pluginv1.ImportDestination{ConnectionId: "hd", Overrides: values("quality_profile_id", 0)}}, fallback,
+		}},
+		"fractional profile":      {Connections: []*pluginv1.ImportConnection{builtIn("bad", "radarr", "quality_profile_id", 1.9)}},
+		"bad tag":                 {Connections: []*pluginv1.ImportConnection{builtIn("bad", "radarr", "tags", []any{"7", "bad"})}},
+		"malformed anime profile": {Advanced: true, Connections: []*pluginv1.ImportConnection{builtIn("bad", "sonarr", "is_default", true, "anime_enabled", true, "anime_quality_profile_id", "wrong")}},
 		"bad fallback tag": {Advanced: true, Connections: []*pluginv1.ImportConnection{hd}, Routes: []*pluginv1.ImportRoute{
 			{Id: "rest", MediaType: movie, Fallback: true, Hd: &pluginv1.ImportDestination{ConnectionId: "hd", Overrides: values("tags", []any{0})}},
 		}},

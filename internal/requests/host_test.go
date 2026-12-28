@@ -71,8 +71,9 @@ type fakeHost struct {
 	grants  map[person]map[string]pluginv1.RequestPermissionLevel
 	limits  map[person]map[string]int // requests left, by permission
 	library map[string]*pluginv1.LibraryTitleFacts
-	hidden  map[person]bool // sees nothing of the library
-	told    []string        // "audience kind: text", once per dedupe key
+	hidden  map[person]bool                        // sees nothing of the library
+	visible map[person]*pluginv1.LibraryTitleFacts // sees only part of a title
+	told    []string                               // "audience kind: text", once per dedupe key
 	keys    map[string]bool
 	call    *hostCall
 	// fuse is asked before and after every commit. An error from the first
@@ -181,7 +182,11 @@ func (h *fakeHost) LibraryFacts(_ context.Context, titles []*pluginv1.RequestTit
 func (h *fakeHost) LibraryFactsFor(_ context.Context, account, profile string, titles []*pluginv1.RequestTitle) ([]*pluginv1.LibraryTitleFacts, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.facts(titles, h.hidden[person{account, profile}]), nil
+	viewer := person{account, profile}
+	if facts := h.visible[viewer]; facts != nil && len(titles) == 1 {
+		return []*pluginv1.LibraryTitleFacts{proto.CloneOf(facts)}, nil
+	}
+	return h.facts(titles, h.hidden[viewer]), nil
 }
 
 func (h *fakeHost) Notify(_ context.Context, req *pluginv1.NotifyRequestRequest) error {

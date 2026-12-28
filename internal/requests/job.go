@@ -61,6 +61,7 @@ type job struct {
 	recheck bool     // the next save makes the request wait, see clear
 	library shelf    // everything the server has: decides on work, never shown
 	visible *shelf   // what the person who asked can see, once read
+	hidden  []*part  // already here but inaccessible, never order them again
 	trouble []string // what to tell those who approve
 }
 
@@ -148,9 +149,7 @@ func (j *job) changed() bool {
 func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) error {
 	key := partKey{j.mediaType(), o.Version, p.Season}
 	any := p.AnyFile || o.Version == standard && (!j.settings.offers4K(j.mediaType()) || unit != nil && unit.UHD)
-	have, missing, seasons := j.library.count(key, any)
-	// The service can know that no more episodes can be had than are there.
-	arrived := have > 0 && (missing == 0 || unit != nil && unit.State == arr.OnDisk && have >= unit.Files)
+	found := j.library.count(key, any, unit)
 	// Compare only the seasons that were delivered. A later premiere can
 	// neither cause a loss nor make up for a season that disappeared.
 	if len(p.Delivered) > 0 {
@@ -159,7 +158,7 @@ func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) er
 		}
 		var lost []string
 		for _, season := range p.Delivered {
-			if !slices.Contains(seasons, season) {
+			if !slices.Contains(found.seasons, season) {
 				lost = append(lost, j.data.partLabel(o.Version, season))
 			}
 		}
@@ -174,52 +173,51 @@ func (j *job) compare(ctx context.Context, o *order, p *part, unit *arr.Unit) er
 			return nil
 		}
 		// A later season's premiere does not change what must return.
-		arrived = len(lost) == 0
-		seasons = p.Delivered
+		found.arrived = len(lost) == 0
+		found.seasons = p.Delivered
 	}
 	switch p.State {
 	case partDone:
 		// Silo sends another event once it is sure that a copy is gone. Until
 		// then a better one may be about to take its place.
-		if have == 0 && !j.library.facts.GetSettling() {
+		if found.have == 0 && !j.library.facts.GetSettling() {
 			return j.lose(ctx, p, key, any)
 		}
 		return nil // more episodes airing later do not undo a delivery
-	case partLost:
-		switch {
-		case arrived:
-			if seen, err := j.canSee(ctx, key, any); err != nil || !seen {
-				return err
-			}
-			for _, season := range p.Delivered {
-				if !j.visible.complete(partKey{key.mediaType, key.version, season}, any) {
-					return nil
-				}
-			}
-			p.State, p.AnyFile, p.Only4K, p.View, p.Delivered = partDone, any, false, availableView, seasons
-		case p.Only4K && !j.library.facts.GetSettling():
-			return j.lose(ctx, p, key, any) // the 4K file can be gone by now
-		}
-		return nil
 	case partGone:
 		return nil
 	}
-	if !arrived {
+	if !found.arrived {
+		if p.Only4K && !j.library.facts.GetSettling() {
+			return j.lose(ctx, p, key, any) // the 4K file can be gone by now
+		}
 		return nil
 	}
-	if o.unplaced(p.Season) && !j.library.whole(key, any, j.data.episodes(p.Season)) {
-		return nil // nobody would fetch the rest
-	}
-	if seen, err := j.canSee(ctx, key, any); err != nil {
+	if err := j.readVisible(ctx); err != nil {
 		return err
-	} else if !seen {
+	}
+	if len(p.Delivered) > 0 {
+		for _, season := range p.Delivered {
+			part := partKey{key.mediaType, key.version, season}
+			if !j.library.count(part, any, nil).visibleIn(j.visible.count(part, any, nil)) {
+				return nil
+			}
+		}
+	} else if !found.visibleIn(j.visible.count(key, any, unit)) {
+		if p.State == partLost {
+			return nil
+		}
 		// Saying "available" would tell them of a library they cannot open.
+		j.hidden = append(j.hidden, p)
 		p.View = view{Phase: attention, Reason: "An administrator needs to check this request."}
 		j.trouble = append(j.trouble, "is in a library the requester cannot access")
 		j.later(whileUnreleased)
 		return nil
 	}
-	*p = part{Season: p.Season, State: partDone, AnyFile: any, View: availableView, Delivered: seasons}
+	if p.State == open && o.unplaced(p.Season) && !j.library.whole(key, any, j.data.episodes(p.Season)) {
+		return nil // nobody would fetch the rest
+	}
+	*p = part{Season: p.Season, State: partDone, AnyFile: any, View: availableView, Delivered: found.seasons}
 	return nil
 }
 
@@ -239,45 +237,36 @@ func (j *job) lose(ctx context.Context, p *part, key partKey, any bool) error {
 		return nil
 	}
 	key.version = uhd
-	if have, _, _ := j.library.count(key, false); have == 0 {
+	if j.library.count(key, false, nil).have == 0 {
 		return nil
 	}
-	seen, err := j.canSee(ctx, key, false)
-	if err != nil {
+	if err := j.readVisible(ctx); err != nil {
 		return err
 	}
-	if seen {
+	if j.visible.count(key, false, nil).have > 0 {
 		p.Only4K, p.View = true, only4KView
 	}
 	return nil
 }
 
-// canSee reports whether the person who asked can see any of the part.
-func (j *job) canSee(ctx context.Context, key partKey, any bool) (bool, error) {
-	if j.visible == nil {
-		facts, err := j.host.LibraryFactsFor(ctx, j.record.GetAccountId(), j.record.GetProfileId(), []*pluginv1.RequestTitle{j.record.GetTitle()})
-		if err != nil {
-			return false, fmt.Errorf("reading the requester's library: %w", err)
-		}
-		if len(facts) != 1 {
-			return false, errors.New("the library did not answer for the title")
-		}
-		seen := newShelf(facts[0], j.now())
-		j.visible = &seen
+func (j *job) readVisible(ctx context.Context) error {
+	if j.visible != nil {
+		return nil
 	}
-	have, _, _ := j.visible.count(key, any)
-	return have > 0, nil
+	facts, err := j.host.LibraryFactsFor(ctx, j.record.GetAccountId(), j.record.GetProfileId(), []*pluginv1.RequestTitle{j.record.GetTitle()})
+	if err != nil {
+		return fmt.Errorf("reading the requester's library: %w", err)
+	}
+	if len(facts) != 1 {
+		return errors.New("the library did not answer for the title")
+	}
+	seen := newShelf(facts[0], j.now())
+	j.visible = &seen
+	return nil
 }
 
-// hidden reports a part that is in the library where the requester cannot see
-// it. Ordering it would download it again.
-func (j *job) hidden(o *order, p *part) bool {
-	if j.visible == nil || p.State != open {
-		return false
-	}
-	key, any := partKey{j.mediaType(), o.Version, p.Season}, o.Version == standard && !j.settings.offers4K(j.mediaType())
-	seen, _, _ := j.visible.count(key, any)
-	return seen == 0 && j.library.complete(key, any)
+func (j *job) wants(p *part) bool {
+	return p.State == open && !slices.Contains(j.hidden, p)
 }
 
 // follow takes an order as far as it can go now: it asks the service, makes
@@ -285,7 +274,7 @@ func (j *job) hidden(o *order, p *part) bool {
 func (j *job) follow(ctx context.Context, o *order) error {
 	var wanted []*part
 	for _, p := range o.Parts {
-		if p.State == open && !j.hidden(o, p) {
+		if j.wants(p) {
 			wanted = append(wanted, p)
 		}
 	}
@@ -369,8 +358,19 @@ func (j *job) follow(ctx context.Context, o *order) error {
 		if err := j.apply(ctx, o, wanted, report, kind, client.WantsSearch()); err != nil {
 			return err
 		}
-		if write == nil || !o.open() {
+		if write == nil {
 			return nil
+		}
+		// A service count can settle a part that looked incomplete before
+		// the call. Plan again without it before sending any changes.
+		planned := len(wanted)
+		wanted = slices.DeleteFunc(wanted, func(p *part) bool { return !j.wants(p) })
+		if len(wanted) == 0 {
+			return nil
+		}
+		if len(wanted) != planned {
+			request, before = j.request(o, wanted), j.due
+			continue
 		}
 
 		if write.Name == arr.WriteAdd {
@@ -512,7 +512,7 @@ func (j *job) apply(ctx context.Context, o *order, wanted []*part, report arr.Re
 		if err := j.compare(ctx, o, p, &unit); err != nil {
 			return err
 		}
-		if p.State != open || j.hidden(o, p) {
+		if !j.wants(p) {
 			continue
 		}
 		p.View = describe(unit, searches, j.mediaType() == series)

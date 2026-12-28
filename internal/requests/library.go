@@ -34,29 +34,40 @@ func fits(files []*pluginv1.LibraryFileFacts, version string, any bool) bool {
 	return false
 }
 
-// count returns how many of a part's episodes are there, and how many are
-// missing: those that aired, or all of them while none has. A movie counts as
-// one. For a whole series it also lists the regular seasons with files.
-func (s shelf) count(p partKey, any bool) (have, missing int, seasons []int) {
-	if s.facts == nil {
-		return 0, 0, nil
+// coverage counts files of the requested version. A movie counts as one.
+type coverage struct {
+	have    int
+	aired   int   // aired episodes with files
+	seasons []int // regular seasons with files, for a whole series
+	arrived bool
+}
+
+// The profile may omit entire seasons. Early files must not make up for
+// inaccessible episodes that have already aired.
+func (c coverage) visibleIn(seen coverage) bool {
+	if c.aired > 0 {
+		return seen.arrived && seen.aired >= c.aired
 	}
+	return seen.arrived && seen.have >= c.have
+}
+
+func (s shelf) count(p partKey, any bool, unit *arr.Unit) (c coverage) {
 	if p.mediaType == movie {
 		if fits(s.facts.GetFiles(), p.version, any) {
-			return 1, 0, nil
+			return coverage{have: 1, arrived: true}
 		}
-		return 0, 1, nil
+		return c
 	}
-	aired, upcoming := 0, 0
+	aired, missing, upcoming := 0, 0, 0
 	for _, season := range s.facts.GetSeasons() {
 		if p.season == arr.WholeTitle && season.GetNumber() <= 0 || p.season != arr.WholeTitle && int(season.GetNumber()) != p.season {
 			continue
 		}
-		before := have
+		before := c.have
 		for _, episode := range season.GetEpisodes() {
 			there := fits(episode.GetFiles(), p.version, any)
 			if there {
-				have++
+				c.have++
 			}
 			switch date := episode.GetAirDate(); {
 			case date == "":
@@ -71,20 +82,25 @@ func (s shelf) count(p partKey, any bool) (have, missing int, seasons []int) {
 				}
 			}
 		}
-		if p.season == arr.WholeTitle && have > before {
-			seasons = append(seasons, int(season.GetNumber()))
+		if p.season == arr.WholeTitle && c.have > before {
+			c.seasons = append(c.seasons, int(season.GetNumber()))
 		}
 	}
+	c.aired = aired - missing
 	if aired == 0 {
 		missing = upcoming // an early file does not make the season
 	}
-	return have, missing, seasons
+	// Sonarr can count a double episode as one. Even then, a whole series
+	// must wait for Silo to have metadata for all its aired seasons.
+	if p.season != arr.WholeTitle || !s.facts.GetEpisodeMetadataIncomplete() {
+		c.arrived = c.have > 0 && (missing == 0 || unit != nil && unit.State == arr.OnDisk && c.have >= unit.Files)
+	}
+	return c
 }
 
 // complete reports whether every aired episode of the part is there.
 func (s shelf) complete(p partKey, any bool) bool {
-	have, missing, _ := s.count(p, any)
-	return have > 0 && missing == 0
+	return s.count(p, any, nil).arrived
 }
 
 // whole reports whether every episode of a season is there, also those that

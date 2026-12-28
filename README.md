@@ -30,6 +30,11 @@ and which requests need approval.
   files are missing, it turns on monitoring and searches. It never changes a
   title's quality profile.
 
+Whole-series requests wait when Silo reports episode metadata gaps, and the
+plugin counts only playable episodes visible to the requester. When
+importing existing settings, blank optional selections stay unset and leave
+server defaults unchanged.
+
 ### Set it up
 
 1. Install or update the plugin.

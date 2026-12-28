@@ -119,6 +119,9 @@ func TestEntryDeletedWhileWaiting(t *testing.T) {
 	w.radarr.Delete(438631)
 	w.pass(time.Hour)
 	w.shows(id, ended, "Removed before arrival")
+	if !w.record(id).GetFailed() {
+		t.Error("the host cannot distinguish the failed order from a cancellation")
+	}
 	w.offers(id, actRetry)
 	w.told("requester failed: “Dune” (2021) was removed before it arrived.")
 	w.pass(48 * time.Hour)
@@ -127,6 +130,9 @@ func TestEntryDeletedWhileWaiting(t *testing.T) {
 	}
 	if resp := w.do(boss, kindRetry, id); resp.GetDone() == nil {
 		t.Fatalf("retry: %v", resp)
+	}
+	if w.record(id).GetFailed() {
+		t.Error("retry kept the previous failure")
 	}
 	w.deliver()
 	w.shows(id, working, "Searching")
@@ -529,6 +535,92 @@ func TestWholeSeries(t *testing.T) {
 	w.shows(id, working, "Searching")
 	w.inLibrary(arcane, seriesFacts(join(season(1, 1080), season(2, 1080))))
 	w.shows(id, done, "Available")
+}
+
+func TestIncompleteEpisodeMetadataOnlyBlocksWholeSeries(t *testing.T) {
+	w := newWorld(t)
+	w.configure(func(s settings) { delete(s, "sonarr_4k") })
+	first := start.AddDate(-2, 0, 0)
+	facts := inSeasons(weekly(1, 3, 3, 3, first))
+	facts.EpisodeMetadataIncomplete = true
+	w.inLibrary(arcane, facts)
+	if got := w.act(alice, create(arcane, 1)).GetRefused().GetCode(); got != requestsystem.RefusedAvailable {
+		t.Errorf("the catalog gap reopened a complete season: %q", got)
+	}
+
+	// Sonarr has every file it knows about. Silo still lacks season 2's metadata.
+	w.useSonarr(arrtest.Weekly(1, 3, first))
+	id := w.request(alice, arcane, nil)
+	w.deliver()
+	w.sonarr.Change(arcTVDB, func(s *arrtest.Series) {
+		for _, e := range s.Episodes {
+			e.HasFile = true
+		}
+	})
+	w.pass(time.Hour)
+	w.shows(id, working, "Downloaded")
+	facts.EpisodeMetadataIncomplete = false
+	// A profile can see only another library with early releases.
+	early := weekly(2, 3, 3, 3, start.AddDate(0, 1, 0))
+	w.host.visible = map[person]*pluginv1.LibraryTitleFacts{alice: inSeasons(early)}
+	w.inLibrary(arcane, inSeasons(facts.Seasons[0], early))
+	w.shows(id, attention, "Needs attention")
+	w.host.visible = nil
+	w.inLibrary(arcane, facts)
+	w.shows(id, done, "Available")
+	facts.EpisodeMetadataIncomplete = true
+	w.inLibrary(arcane, facts)
+	w.shows(id, done, "Available")
+}
+
+func TestOnlyPartOfTheOrderIsVisible(t *testing.T) {
+	for _, version := range []string{standard, uhd} {
+		t.Run(version, func(t *testing.T) {
+			w := newWorld(t)
+			if version == standard {
+				w.configure(func(s settings) { delete(s, "sonarr_4k") })
+			}
+			id := w.request(alice, arcane, []string{version}, 1)
+			all := season(1, 2160)
+			if version == standard {
+				all[1001] = 1080
+			}
+			partial := map[person]*pluginv1.LibraryTitleFacts{alice: seriesFacts(map[int]int32{1001: all[1001]})}
+			w.host.visible = partial
+			w.inLibrary(arcane, seriesFacts(all))
+			w.pass(24 * time.Hour)
+			w.shows(id, attention, "Needs attention")
+			if w.changes() != 0 || slices.ContainsFunc(w.host.told, func(s string) bool { return strings.HasPrefix(s, "requester available") }) {
+				t.Fatalf("ordered or announced a partially visible season: %q", w.host.told)
+			}
+			w.host.visible = nil
+			w.inLibrary(arcane, seriesFacts(all))
+			w.shows(id, done, "Available")
+			w.inLibrary(arcane, seriesFacts(nil))
+			w.host.visible = partial
+			w.inLibrary(arcane, seriesFacts(all))
+			w.shows(id, removed, "Removed")
+		})
+	}
+}
+
+func TestOnlyTheMissingSeasonIsMonitored(t *testing.T) {
+	w := newWorld(t)
+	existing := arcaneIn()
+	existing.Profile, existing.Monitored = arrtest.ProfileHD, true
+	for _, e := range existing.Episodes {
+		e.HasFile = e.Season == 1
+	}
+	w.sonarr.Put(existing)
+	id := w.request(alice, arcane, nil, 1, 2)
+	// Sonarr counts three episodes in season 1 and Silo lists four.
+	// The profile only has access to the first two.
+	first := start.AddDate(-2, 0, 0)
+	w.host.visible = map[person]*pluginv1.LibraryTitleFacts{alice: inSeasons(weekly(1, 2, 2, 2, first))}
+	w.inLibrary(arcane, inSeasons(weekly(1, 4, 3, 4, first)))
+	w.pass(time.Hour)
+	w.shows(id, attention, "Needs attention")
+	w.monitors("S2E1 S2E2 S2E3")
 }
 
 func TestWholeSeriesTracksDeliveredSeasons(t *testing.T) {

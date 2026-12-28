@@ -77,7 +77,11 @@ func (*Server) PlanImport(_ context.Context, req *pluginv1.PlanRequestImportRequ
 			names[target.kind] = append(names[target.kind], name)
 			values["name"], values["version"] = name, version
 		}
-		servers[c.GetId()] = importServer{target, values}
+		server := importServer{slot: target, values: values}
+		if cfg["anime_enabled"] == true || cfg["anime_enabled"] == "true" {
+			server.animeProfile = cfg["anime_quality_profile_id"]
+		}
+		servers[c.GetId()] = server
 		if main {
 			// Keep the original settings for rules that use this server.
 			if overrides := destination(fallback[media], version).GetOverrides(); overrides != nil {
@@ -121,7 +125,7 @@ func (*Server) PlanImport(_ context.Context, req *pluginv1.PlanRequestImportRequ
 			if to.mediaType != r.GetMediaType() || to.version != version || version == uhd && r.GetSkipUhd() {
 				return refuse("A saved routing rule targets an incompatible server and cannot be imported.")
 			}
-			if !r.GetFallback() && !to.setRule(values, d.GetOverrides().AsMap(), destination(fallback[r.GetMediaType()], version)) {
+			if !r.GetFallback() && !to.setRule(values, r, fallback[r.GetMediaType()]) {
 				return refuse("A saved routing rule changes settings this plugin cannot import.")
 			}
 		}
@@ -205,15 +209,24 @@ func importSettings(cfg map[string]any, media string, advanced, routed bool) map
 
 type importServer struct {
 	slot
-	values map[string]any
+	values       map[string]any
+	animeProfile any
 }
 
-func (s importServer) setRule(fields, overrides map[string]any, fallback *pluginv1.ImportDestination) bool {
+func (s importServer) setRule(fields map[string]any, rule, fallback *pluginv1.ImportRoute) bool {
 	fields[serverField(s.version)] = s.key
+	overrides := destination(rule, s.version).GetOverrides().AsMap()
+	// The request_routes migration copied the optional anime profile verbatim.
+	// Only undo that copy when the original selector confirms it was unset.
+	if rule.GetId() == "anime-"+s.mediaType && (s.mediaType == movie || overrides["series_type"] == "anime") {
+		if raw := overrides["quality_profile_id"]; savedID(raw) == 0 && raw == s.animeProfile {
+			delete(overrides, "quality_profile_id")
+		}
+	}
 	// A rule sending to the same server as Everything else used to inherit
 	// the original server settings, not the overrides on Everything else.
 	if s.isMain() {
-		for k := range fallback.GetOverrides().GetFields() {
+		for k := range destination(fallback, s.version).GetOverrides().GetFields() {
 			if _, set := overrides[k]; !set {
 				overrides[k] = s.values[k]
 			}
@@ -344,7 +357,11 @@ func savedID(raw any) int {
 	case int:
 		return v
 	case string:
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && int(float64(n)) == n {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return 0 // an unset selector, still rejected for required IDs
+		}
+		if n, err := strconv.Atoi(v); err == nil && int(float64(n)) == n {
 			return n
 		}
 	}

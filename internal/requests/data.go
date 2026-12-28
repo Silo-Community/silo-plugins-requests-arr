@@ -272,6 +272,7 @@ func (d *recordData) render(record *pluginv1.RequestRecord, pending bool) error 
 		return errors.New("the request's data is too large")
 	}
 	record.Data = raw
+	record.Failed = d.End != nil && d.End.Kind == endGone
 	record.Permissions = nil
 	record.UniqueKeys = nil
 	record.Parts = nil
