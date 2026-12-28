@@ -31,10 +31,13 @@ const (
 	WriteSearch  = "search"
 )
 
-// Order is what one request wants from one service. In Request, TVDBID can be
-// missing: it is then looked up by TMDBID.
+// Order is one version of one title. Sonarr looks up a missing TVDB ID by TMDB ID.
 type Order struct {
-	Request
+	TMDBID int
+	TVDBID int
+	// No season numbers means a whole series. Zero selects specials.
+	Seasons       []int
+	SeasonDetails []SeasonDetail
 	// Anime overrides the provider's classification when Silo supplied one.
 	Anime *bool
 	// UHD orders a 4K copy. The quality profile has to allow 4K, and for any
@@ -189,6 +192,7 @@ func (e *BlockedError) Error() string {
 
 // OrderClient places and follows orders at one service.
 type OrderClient struct {
+	kind   string
 	in     Instance
 	client *httpclient.Client
 	now    func() time.Time
@@ -209,14 +213,12 @@ func NewServiceClient(baseURL, apiKey string) *httpclient.Client {
 	return httpclient.New(baseURL, apiKey, orderHTTP)
 }
 
-// NewOrderClient returns a client for the service in describes. Its Options
-// are those of the existing plugin; "monitored": false adds movies without
-// monitoring or searching them.
-func NewOrderClient(in Instance, now func() time.Time) *OrderClient {
-	return &OrderClient{in: in, client: NewServiceClient(in.BaseURL, in.APIKeyRef), now: now}
+// NewOrderClient places orders using one server's settings.
+func NewOrderClient(kind string, in Instance, now func() time.Time) *OrderClient {
+	return &OrderClient{kind: kind, in: in, client: NewServiceClient(in.URL, in.APIKey), now: now}
 }
 
-func (c *OrderClient) name() string { return KindLabel(c.in.Kind) }
+func (c *OrderClient) name() string { return KindLabel(c.kind) }
 
 // Plan reads what the service has of an order and names the next write it
 // needs, or nil. It updates note with what it learned and never writes to the
@@ -224,7 +226,7 @@ func (c *OrderClient) name() string { return KindLabel(c.in.Kind) }
 //
 // The error is a *UnavailableError or a *BlockedError.
 func (c *OrderClient) Plan(ctx context.Context, o Order, note *OrderNote) (Report, *Write, error) {
-	if o.MediaType == MediaTypeSeries {
+	if c.kind == "sonarr" {
 		return c.planSeries(ctx, o, note)
 	}
 	return c.planMovie(ctx, o, note)
@@ -327,19 +329,33 @@ func (c *OrderClient) checkProfile(ctx context.Context, id int, uhd, existing bo
 	return blocked
 }
 
-func (c *OrderClient) wantsSearch() bool {
-	return c.monitors() && BoolOption(c.in.Options, "search_on_add", true)
+// WantsSearch reports whether the service searches for new orders.
+func (c *OrderClient) WantsSearch() bool {
+	return c.in.SearchOnAdd && (c.kind == "sonarr" || c.in.MonitorMovies)
 }
 
-func (c *OrderClient) monitors() bool { return BoolOption(c.in.Options, "monitored", true) }
-
-// instanceFor is the connection with its anime overrides applied.
+// instanceFor applies anime overrides to a copy of the server settings.
 func (c *OrderClient) instanceFor(anime bool) Instance {
-	return ResolveInstance(PlannedTarget{Instance: c.in, IsAnime: anime && c.in.AnimeEnabled})
+	in := c.in
+	if anime && in.AnimeEnabled {
+		if in.AnimeRootFolder != "" {
+			in.RootFolder = in.AnimeRootFolder
+		}
+		if in.AnimeQualityProfileID > 0 {
+			in.QualityProfileID = in.AnimeQualityProfileID
+		}
+		if len(in.AnimeTags) > 0 {
+			in.Tags = in.AnimeTags
+		}
+		if c.kind == "sonarr" && !in.FixedSeriesType {
+			in.SeriesType = "anime"
+		}
+	}
+	return in
 }
 
 func (c *OrderClient) checkSettings(in Instance) error {
-	if in.QualityProfileID == nil || in.RootFolder == "" {
+	if in.QualityProfileID <= 0 || in.RootFolder == "" {
 		return &BlockedError{
 			Reason: settingsReason,
 			Detail: "Choose a quality profile and a root folder for " + c.name() + " in the plugin's settings.",
@@ -354,9 +370,7 @@ func (c *OrderClient) queueState(ctx context.Context, note *OrderNote, queue []Q
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 	// An old failure says nothing while another download is running.
-	alive := slices.DeleteFunc(slices.Clone(queue), func(q QueueResource) bool {
-		return EvaluateQueue([]QueueResource{q}).State == QueueStateFailed
-	})
+	alive := slices.DeleteFunc(slices.Clone(queue), QueueResource.failed)
 	switch {
 	case len(alive) > 0:
 		return Unit{State: Downloading, Progress: EvaluateProgress(alive)}, true

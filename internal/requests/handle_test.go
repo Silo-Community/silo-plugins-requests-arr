@@ -28,7 +28,11 @@ func TestMovieFromRequestToLibrary(t *testing.T) {
 		t.Error("a plain request reached the 4K server")
 	}
 
-	w.radarr.SetQueue(arrtest.Download{ID: "a", EntryID: 101, Status: "downloading", State: "downloading", Size: 1000, Left: 400})
+	// A failed release still in the queue must not affect its replacement's progress.
+	w.radarr.SetQueue(
+		arrtest.Download{ID: "old", EntryID: 101, Status: "queued", State: "failedPending"},
+		arrtest.Download{ID: "a", EntryID: 101, Status: "downloading", State: "downloading", Size: 1000, Left: 400},
+	)
 	w.pass(time.Minute)
 	w.shows(id, working, "Downloading")
 	if part := w.record(id).Parts[0]; part.Done != 600 || part.Total != 1000 {

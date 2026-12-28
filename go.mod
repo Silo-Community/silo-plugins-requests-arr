@@ -3,7 +3,7 @@ module github.com/Silo-Community/silo-plugins-requests-arr
 go 1.26.12
 
 require (
-	github.com/Silo-Server/silo-plugin-sdk v0.44.1-0.20261227185144-98f0ca5648c6
+	github.com/Silo-Server/silo-plugin-sdk v0.44.1-0.20261228145753-01c269d7a1c0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 )

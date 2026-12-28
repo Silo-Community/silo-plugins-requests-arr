@@ -63,6 +63,11 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 		return refuse("unknown_title", "Silo does not have enough information to request this title."), nil
 	}
 
+	// A season card names the seasons the host validated. A form must
+	// never replace that selection or widen it to the whole series.
+	if _, supplied := req.GetValues().GetFields()[fieldSeasons]; len(req.GetSeasons()) > 0 && (mediaType != series || supplied) {
+		return refuse("invalid_seasons", "Choose a valid season."), nil
+	}
 	choice, invalid := readChoice(req, offered)
 	if invalid != nil && !req.GetPreview() {
 		return &pluginv1.RequestActionResponse{Result: &pluginv1.RequestActionResponse_Invalid{Invalid: &pluginv1.RequestInvalid{FieldErrors: invalid}}}, nil
@@ -76,7 +81,7 @@ func (s *Server) create(ctx context.Context, host Host, req *pluginv1.RequestAct
 	if req.GetPreview() || req.GetInteractive() && len(allowed) > 1 && !choice.versionsGiven {
 		form := createForm(req, allowed, choice, held)
 		if form == nil {
-			return refuseTaken(title, offered, choice.seasons, held), nil
+			return refuseTaken(title, allowed, choice.seasons, held), nil
 		}
 		return &pluginv1.RequestActionResponse{Result: &pluginv1.RequestActionResponse_Form{Form: form}}, nil
 	}
@@ -249,10 +254,11 @@ func readChoice(req *pluginv1.RequestActionRequest, offered []string) (choice, m
 		slices.SortFunc(out.versions, func(a, b string) int { return slices.Index(offered, a) - slices.Index(offered, b) })
 	}
 	if req.GetTitle().GetMediaType() == series {
-		for _, season := range req.GetSeasons() {
-			out.seasons = append(out.seasons, int(season))
-		}
-		if given, ok := values[fieldSeasons]; ok {
+		if len(req.GetSeasons()) > 0 {
+			for _, season := range req.GetSeasons() {
+				out.seasons = append(out.seasons, int(season))
+			}
+		} else if given, ok := values[fieldSeasons]; ok {
 			seasons, problem := parseSeasons(stringsOf(given))
 			if problem != "" {
 				invalid[fieldSeasons] = problem
@@ -539,12 +545,25 @@ func allowedVersions(viewer *pluginv1.RequestViewer, offered []string) []string 
 // choice. It returns nil when every allowed version is there or requested
 // already.
 func createForm(req *pluginv1.RequestActionRequest, allowed []string, chosen choice, held holdings) *pluginv1.RequestForm {
-	title, listed := req.GetTitle(), listedSeasons(req)
+	title := req.GetTitle()
+	fixed := len(req.GetSeasons()) > 0
+	var listed []*pluginv1.RequestTitleSeason
+	if !fixed {
+		listed = listedSeasons(req)
+	}
 	form := &pluginv1.RequestForm{Title: clip("Request "+quoted(title), requestsystem.MaxLabelRunes), SubmitLabel: "Request"}
 	var free []string
 	var options []*pluginv1.RequestFieldOption
 	for _, version := range allowed {
-		option := &pluginv1.RequestFieldOption{Value: version, Label: versionName(version), DisabledReason: held.version(version, listed)}
+		option := &pluginv1.RequestFieldOption{Value: version, Label: versionName(version)}
+		switch {
+		case !fixed:
+			option.DisabledReason = held.version(version, listed)
+		case held.has(version, chosen.seasons):
+			option.DisabledReason = inLibrary
+		case conflict(title, []string{version}, chosen.seasons, held.taken) != "":
+			option.DisabledReason = isRequested
+		}
 		if version == uhd {
 			option.Permission = requestsystem.Permission4K
 		}
@@ -570,20 +589,14 @@ func createForm(req *pluginv1.RequestActionRequest, allowed []string, chosen cho
 			}),
 		})
 	}
-	if title.GetMediaType() != series {
+	if title.GetMediaType() != series || fixed {
 		return form
 	}
 	field, none := seasonText(chosen.seasons), "Leave empty for the whole series. "
 	if len(listed) > 0 {
 		field, none = seasonPicker(listed, selected, chosen.seasons, held), "Leave unselected to request the whole series (without specials)."
 	}
-	// An app that names seasons itself sends them along with the form, and
-	// leaves out an empty field. The answer would be those seasons and not the
-	// whole series, so the field cannot be emptied.
-	field.Required = len(req.GetSeasons()) > 0
-	if !field.Required {
-		field.Help = none + field.Help
-	}
+	field.Help = none + field.Help
 	form.Fields = append(form.Fields, field)
 	return form
 }

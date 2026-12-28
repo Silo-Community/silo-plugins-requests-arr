@@ -13,6 +13,25 @@ import (
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
 )
 
+type movieResource struct {
+	ID                  int             `json:"id,omitempty"`
+	Title               string          `json:"title,omitempty"`
+	TMDBID              int             `json:"tmdbId,omitempty"`
+	Year                int             `json:"year,omitempty"`
+	TitleSlug           string          `json:"titleSlug,omitempty"`
+	QualityProfileID    int             `json:"qualityProfileId,omitempty"`
+	RootFolderPath      string          `json:"rootFolderPath,omitempty"`
+	Monitored           bool            `json:"monitored"`
+	MinimumAvailability string          `json:"minimumAvailability,omitempty"`
+	Tags                []int           `json:"tags,omitempty"`
+	AddOptions          addMovieOptions `json:"addOptions,omitempty"`
+}
+
+type addMovieOptions struct {
+	SearchForMovie bool   `json:"searchForMovie"`
+	Monitor        string `json:"monitor,omitempty"`
+}
+
 // movieEntry is what an order reads of a movie in Radarr.
 type movieEntry struct {
 	ID                  int        `json:"id"`
@@ -71,7 +90,7 @@ func (c *OrderClient) planMovie(ctx context.Context, o Order, note *OrderNote) (
 	switch note.Sent {
 	case WriteAdd:
 		// Radarr searches for what it adds when the add asks for it.
-		note.Placed, note.Searched, note.SearchedAt = movie.Monitored, movie.Monitored && c.wantsSearch(), c.now()
+		note.Placed, note.Searched, note.SearchedAt = movie.Monitored, movie.Monitored && c.WantsSearch(), c.now()
 		note.Sent = ""
 	case WriteMonitor:
 		note.Sent = "" // what it did shows in the entry
@@ -106,7 +125,7 @@ func (c *OrderClient) planMovie(ctx context.Context, o Order, note *OrderNote) (
 
 	if !movie.Monitored {
 		switch {
-		case !c.monitors():
+		case !c.in.MonitorMovies:
 			// Nothing is searched for behind the administrator's back.
 			if !busy {
 				set(Parked)
@@ -166,13 +185,17 @@ func (c *OrderClient) addMovie(ctx context.Context, o Order) (*Write, error) {
 	if err := c.checkSettings(in); err != nil {
 		return nil, err
 	}
-	if err := c.checkProfile(ctx, *in.QualityProfileID, o.UHD, false); err != nil {
+	if err := c.checkProfile(ctx, in.QualityProfileID, o.UHD, false); err != nil {
 		return nil, err
 	}
 	payload := movie.movieResource
 	payload.ID = 0
-	payload.configure(in)
-	payload.AddOptions.SearchForMovie = c.wantsSearch()
+	payload.RootFolderPath = in.RootFolder
+	payload.QualityProfileID = in.QualityProfileID
+	payload.Monitored = in.MonitorMovies
+	payload.MinimumAvailability = in.MinimumAvailability
+	payload.Tags = in.Tags
+	payload.AddOptions = addMovieOptions{SearchForMovie: c.WantsSearch(), Monitor: "movieOnly"}
 	return &Write{Name: WriteAdd, do: func(ctx context.Context) error {
 		return c.client.PostJSON(ctx, "/api/v3/movie", payload, nil)
 	}}, nil
@@ -184,8 +207,8 @@ func (c *OrderClient) searchMovie(ctx context.Context, o Order, note *OrderNote,
 	if note.Searched {
 		return nil, nil
 	}
-	if busy || !c.wantsSearch() {
-		note.Searched, note.Sent = c.wantsSearch(), ""
+	if busy || !c.WantsSearch() {
+		note.Searched, note.Sent = c.WantsSearch(), ""
 		return nil, nil
 	}
 	commands, err := c.recentCommands(ctx, note)

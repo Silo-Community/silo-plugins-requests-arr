@@ -174,7 +174,7 @@ func load(ctx context.Context, in slot, given *service) (*choices, problems) {
 		logProblem(ctx, slog.LevelWarn, "a connection test failed", "server", in.key, "error", err)
 		return problems{"url": arr.UnavailableReason(name, err)}
 	}
-	kind, _, err := arr.DetectService(ctx, client)
+	kind, err := arr.DetectService(ctx, client)
 	if err != nil {
 		return nil, failed(err)
 	}
@@ -193,8 +193,8 @@ func load(ctx context.Context, in slot, given *service) (*choices, problems) {
 		}
 		out.folders = append(out.folders, one)
 	}
-	var profiles []arr.QualityProfileResource
-	if err := client.GetJSON(ctx, "/api/v3/qualityprofile", &profiles); err != nil {
+	profiles, err := arr.ListQualityProfiles(ctx, client)
+	if err != nil {
 		return nil, failed(err)
 	}
 	for _, profile := range profiles {

@@ -165,7 +165,7 @@ func (r *route) apply(found *service) *service {
 		out.MinimumAvailability = r.Availability
 	}
 	if r.SeriesType != "" {
-		out.SeriesType, out.fixedSeriesType = r.SeriesType, true
+		out.SeriesType, out.FixedSeriesType = r.SeriesType, true
 	}
 	return &out
 }

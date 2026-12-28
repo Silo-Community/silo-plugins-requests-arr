@@ -1,7 +1,5 @@
 // Command silo-plugins-requests-arr handles Silo's movie and series requests
-// with Sonarr and Radarr. An administrator chooses whether it runs requests by
-// itself (request_system.v1) or only fulfills the ones Silo's built-in system
-// approved (request_router.v1).
+// with Sonarr and Radarr.
 package main
 
 import (
@@ -10,7 +8,6 @@ import (
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtime"
 
 	"github.com/Silo-Community/silo-plugins-requests-arr/internal/requests"
-	"github.com/Silo-Community/silo-plugins-requests-arr/internal/router"
 )
 
 var version string
@@ -25,7 +22,7 @@ func main() {
 		}
 		return nil
 	})
-	runtime.ServeManifestWithOptions(manifestJSON, version, runtime.CapabilityServers{RequestRouter: router.New()},
+	runtime.ServeManifestWithOptions(manifestJSON, version, runtime.CapabilityServers{},
 		runtime.WithRequestSystem(system), runtime.WithRequestRules(system), runtime.WithRequestImport(system),
 		runtime.WithConfigure(system.Configure), runtime.WithConfigurationChecks(requests.Checks{}))
 }

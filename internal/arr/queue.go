@@ -5,13 +5,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 )
 
 type QueueResource struct {
 	ID        int `json:"id,omitempty"`
-	MovieID   int `json:"movieId,omitempty"`
-	SeriesID  int `json:"seriesId,omitempty"`
 	EpisodeID int `json:"episodeId,omitempty"`
 	// SeasonNumber is the Sonarr season the download belongs to; nil when
 	// the server does not report one.
@@ -21,69 +18,20 @@ type QueueResource struct {
 	TrackedDownloadStatus string `json:"trackedDownloadStatus,omitempty"`
 	TrackedDownloadState  string `json:"trackedDownloadState,omitempty"`
 	DownloadID            string `json:"downloadId,omitempty"`
-	OutputPath            string `json:"outputPath,omitempty"`
+
 	// Size and SizeLeft are bytes, which the arr reports as decimals; 0 when
 	// the download client does not know the size yet. Case-insensitive
 	// decoding also accepts sizeLeft, the name Sonarr v5 moves to.
 	Size     float64 `json:"size,omitempty"`
 	SizeLeft float64 `json:"sizeleft,omitempty"`
-	// EstimatedCompletionTime is nil when the download client has no estimate.
-	EstimatedCompletionTime *time.Time `json:"estimatedCompletionTime,omitempty"`
 }
 
-type QueueEvaluation struct {
-	State          string
-	ExternalStatus string
-	Message        string
+func (q QueueResource) failed() bool {
+	state := strings.TrimSpace(q.TrackedDownloadState)
+	return strings.TrimSpace(q.Status) == "failed" || state == "failed" || state == "failedPending"
 }
 
-const (
-	QueueStateQueued      = "queued"
-	QueueStateDownloading = "downloading"
-	QueueStateFailed      = "failed"
-)
-
-func EvaluateQueue(resources []QueueResource) QueueEvaluation {
-	if len(resources) == 0 {
-		return QueueEvaluation{State: QueueStateQueued, ExternalStatus: "not_in_queue"}
-	}
-
-	queued := false
-	downloadingStatus := ""
-	for _, resource := range resources {
-		status := strings.TrimSpace(resource.Status)
-		state := strings.TrimSpace(resource.TrackedDownloadState)
-		externalStatus := joinStatus(status, state)
-
-		if status == "failed" || state == "failed" || state == "failedPending" {
-			return QueueEvaluation{
-				State:          QueueStateFailed,
-				ExternalStatus: externalStatus,
-				Message:        queueFailureMessage(resource, externalStatus),
-			}
-		}
-		// A download the arr is importing, waiting to import, or cannot
-		// import is still in flight.
-		phase := queuePhase(resource)
-		if status == "downloading" || state == "downloading" || phase == PhaseImporting || phase == PhaseImportBlocked {
-			if downloadingStatus == "" {
-				downloadingStatus = externalStatus
-			}
-			queued = true
-			continue
-		}
-		queued = true
-	}
-	if downloadingStatus != "" {
-		return QueueEvaluation{State: QueueStateDownloading, ExternalStatus: downloadingStatus}
-	}
-	if queued {
-		return QueueEvaluation{State: QueueStateQueued, ExternalStatus: "queued"}
-	}
-	return QueueEvaluation{State: QueueStateQueued, ExternalStatus: "unknown"}
-}
-
-// Download phases, as the host names them.
+// Download phases for the request display.
 const (
 	PhaseQueued        = "queued"
 	PhaseDownloading   = "downloading"
@@ -111,10 +59,6 @@ type Progress struct {
 	// size yet: summing only the known sizes would overstate the percentage.
 	BytesTotal int64
 	BytesLeft  int64
-	// EstimatedCompletion is the latest estimate; nil when none has one.
-	EstimatedCompletion *time.Time
-	// Downloads counts the distinct downloads.
-	Downloads int
 }
 
 // EvaluateProgress sums the queue items into one figure, or returns nil for an
@@ -129,18 +73,11 @@ func EvaluateProgress(resources []QueueResource) *Progress {
 	sizeUnknown := false
 	for i, resource := range resources {
 		progress.Phase = higherPhase(progress.Phase, queuePhase(resource))
-		if eta := resource.EstimatedCompletionTime; eta != nil {
-			if progress.EstimatedCompletion == nil || eta.After(*progress.EstimatedCompletion) {
-				progress.EstimatedCompletion = eta
-			}
-		}
-
 		key := downloadKey(resource, i)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		progress.Downloads++
 		size := roundBytes(resource.Size)
 		if size <= 0 {
 			sizeUnknown = true
@@ -153,13 +90,6 @@ func EvaluateProgress(resources []QueueResource) *Progress {
 		progress.BytesTotal, progress.BytesLeft = 0, 0
 	}
 	return progress
-}
-
-// heldRelease reports a queue item for a release the arr is holding back (a
-// delay profile, an unavailable download client) instead of downloading.
-func heldRelease(resource QueueResource) bool {
-	status := strings.TrimSpace(resource.Status)
-	return status == "delay" || status == "downloadClientUnavailable"
 }
 
 // downloadKey identifies the download a queue item belongs to: its downloadId,
@@ -218,25 +148,4 @@ func higherPhase(a, b string) string {
 
 func roundBytes(n float64) int64 {
 	return int64(math.Round(n))
-}
-
-func joinStatus(status, state string) string {
-	switch {
-	case status != "" && state != "":
-		return status + "/" + state
-	case status != "":
-		return status
-	case state != "":
-		return state
-	default:
-		return "unknown"
-	}
-}
-
-func queueFailureMessage(resource QueueResource, externalStatus string) string {
-	title := strings.TrimSpace(resource.Title)
-	if title == "" {
-		return "external queue failed: " + externalStatus
-	}
-	return "external queue failed for " + title + ": " + externalStatus
 }

@@ -366,7 +366,7 @@ func (j *job) follow(ctx context.Context, o *order) error {
 		if note.EntryID != 0 {
 			o.Server = found.address()
 		}
-		if err := j.apply(ctx, o, wanted, report, kind, found.searches(in)); err != nil {
+		if err := j.apply(ctx, o, wanted, report, kind, client.WantsSearch()); err != nil {
 			return err
 		}
 		if write == nil || !o.open() {
@@ -443,11 +443,9 @@ func (j *job) gone(wanted []*part) {
 
 func (j *job) request(o *order, wanted []*part) arr.Order {
 	title := j.record.GetTitle()
-	out := arr.Order{UHD: o.Version == uhd, Anime: j.data.Anime, Request: arr.Request{
-		MediaType: arr.MediaType(title.GetMediaType()), TMDBID: number(title, "tmdb"), Title: title.GetName(), Year: int(title.GetYear()),
-	}}
-	if tvdb := number(title, "tvdb"); tvdb > 0 {
-		out.TVDBID = &tvdb
+	out := arr.Order{
+		UHD: o.Version == uhd, Anime: j.data.Anime,
+		TMDBID: number(title, "tmdb"), TVDBID: number(title, "tvdb"),
 	}
 	for _, p := range wanted {
 		if p.Season != arr.WholeTitle {

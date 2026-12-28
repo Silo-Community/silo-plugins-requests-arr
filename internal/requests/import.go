@@ -13,27 +13,25 @@ import (
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/config"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/requestsystem"
 	"google.golang.org/protobuf/types/known/structpb"
-
-	"github.com/Silo-Community/silo-plugins-requests-arr/internal/arr"
 )
 
 // PlanImport translates built-in routing without changing the running plugin.
 // Silo supplies addresses and API keys and checks the proposed servers before saving.
 func (*Server) PlanImport(_ context.Context, req *pluginv1.PlanRequestImportRequest) (*pluginv1.PlanRequestImportResponse, error) {
 	refuse := func(message string) (*pluginv1.PlanRequestImportResponse, error) {
-		return &pluginv1.PlanRequestImportResponse{Problem: message}, nil
+		return &pluginv1.PlanRequestImportResponse{Problem: message + " Enter the plugin settings manually."}, nil
 	}
 	if len(req.GetConnections()) == 0 {
-		return refuse("Enable a Radarr or Sonarr server before importing.")
+		return refuse("No saved enabled Radarr or Sonarr server was found to import.")
 	}
 	fallback := map[string]*pluginv1.ImportRoute{}
 	for _, r := range req.GetRoutes() {
 		if !req.GetAdvanced() || r.GetMediaType() != movie && r.GetMediaType() != series {
-			return refuse("Check the routing mode and media types before importing.")
+			return refuse("The saved routing mode or media types cannot be imported.")
 		}
 		if r.GetFallback() {
 			if fallback[r.GetMediaType()] != nil || r.GetHd().GetConnectionId() == "" || r.GetSkipUhd() {
-				return refuse("Choose one Standard server for Everything else in each set of routing rules.")
+				return refuse("The saved Everything else rule is missing a single Standard server and cannot be imported.")
 			}
 			fallback[r.GetMediaType()] = r
 		}
@@ -47,23 +45,23 @@ func (*Server) PlanImport(_ context.Context, req *pluginv1.PlanRequestImportRequ
 	}
 	for _, c := range req.GetConnections() {
 		cfg := c.GetConfig().AsMap()
-		media := map[string]string{"radarr": movie, "sonarr": series}[arr.StringOption(cfg, "service_kind", "")]
+		media := map[string]string{"radarr": movie, "sonarr": series}[stringOption(cfg, "service_kind", "")]
 		if media == "" || len(c.GetSupportedMediaTypes()) > 0 && !slices.Contains(c.GetSupportedMediaTypes(), media) {
-			return refuse("Check that each Radarr server accepts movies and each Sonarr server accepts series.")
+			return refuse("A saved Radarr or Sonarr server has an incompatible media type and cannot be imported.")
 		}
 		version, defaultKey := standard, "is_default"
-		if arr.BoolOption(cfg, "is_4k", false) || arr.BoolOption(cfg, "is_default_4k", false) {
+		if boolOption(cfg, "is_4k", false) || boolOption(cfg, "is_default_4k", false) {
 			version, defaultKey = uhd, "is_default_4k"
 		}
 		target := slotFor(media, version)
 		// Standard picks the sole server of each tier. Advanced uses the
 		// router's old default flags only for types with no routing rules.
-		main := !req.GetAdvanced() || arr.BoolOption(cfg, defaultKey, false)
+		main := !req.GetAdvanced() || boolOption(cfg, defaultKey, false)
 		if r := fallback[media]; r != nil {
 			main = c.GetId() == destination(r, version).GetConnectionId()
 		}
 		if c.GetId() == "" || servers[c.GetId()].key != "" || main && mains[target.key] {
-			return refuse("Choose one default server for each version before importing.")
+			return refuse("The saved settings do not name a single default server for each version and cannot be imported.")
 		}
 		values := importSettings(cfg, media, req.GetAdvanced(), fallback[media] != nil)
 		if main {
@@ -83,7 +81,7 @@ func (*Server) PlanImport(_ context.Context, req *pluginv1.PlanRequestImportRequ
 				values = maps.Clone(values)
 				for k, v := range overrides.AsMap() {
 					if _, supported := values[k]; !supported {
-						return refuse("Everything else changes settings this plugin cannot import.")
+						return refuse("The saved Everything else rule changes settings this plugin cannot import.")
 					}
 					values[k] = v
 				}
@@ -91,18 +89,18 @@ func (*Server) PlanImport(_ context.Context, req *pluginv1.PlanRequestImportRequ
 		}
 		encoded, err := structpb.NewStruct(values)
 		if err != nil {
-			return refuse("Check the settings of each server before importing.")
+			return refuse("The saved server settings could not be imported.")
 		}
 		out.Connections = append(out.Connections, &pluginv1.ImportedConnection{ConnectionId: c.GetId(), Key: target.key, Values: encoded})
 	}
 	for _, in := range servers {
 		if !mains[slotFor(in.mediaType, standard).key] {
-			return refuse("Set up a default Standard server for each media type before importing.")
+			return refuse("The saved settings are missing a default Standard server for a media type and cannot be imported.")
 		}
 	}
 	for _, r := range req.GetRoutes() {
 		if fallback[r.GetMediaType()] == nil {
-			return refuse("Choose a server for Everything else before importing routing rules.")
+			return refuse("The saved routing rules are missing an Everything else server and cannot be imported.")
 		}
 		values := map[string]any{}
 		for _, version := range []string{standard, uhd} {
@@ -115,19 +113,19 @@ func (*Server) PlanImport(_ context.Context, req *pluginv1.PlanRequestImportRequ
 			}
 			to := servers[d.GetConnectionId()]
 			if to.mediaType != r.GetMediaType() || to.version != version || version == uhd && r.GetSkipUhd() {
-				return refuse("Check that each routing rule selects an enabled server for its media type and version.")
+				return refuse("A saved routing rule targets an incompatible server and cannot be imported.")
 			}
 			if !r.GetFallback() && !to.setRule(values, d.GetOverrides().AsMap(), destination(fallback[r.GetMediaType()], version)) {
-				return refuse("A routing rule changes settings this plugin cannot import. Check the server overrides.")
+				return refuse("A saved routing rule changes settings this plugin cannot import.")
 			}
 		}
 		if !r.GetFallback() {
 			if len(values) == 0 {
-				return refuse("Choose a server or skip 4K in each routing rule before importing.")
+				return refuse("A saved routing rule has no destination or 4K choice and cannot be imported.")
 			}
 			rule, err := structpb.NewStruct(values)
 			if err != nil {
-				return refuse("Check the settings in each routing rule.")
+				return refuse("The saved routing rule settings could not be imported.")
 			}
 			out.Rules = append(out.Rules, &pluginv1.ImportedRule{RouteId: r.GetId(), Values: rule})
 		}
@@ -169,20 +167,20 @@ func importSettings(cfg map[string]any, media string, advanced, routed bool) map
 	defaults := newService()
 	values := map[string]any{
 		"root_folder":        cfg["root_folder"],
-		"quality_profile_id": arr.IntOption(cfg, "quality_profile_id", 0),
-		"search_on_add":      arr.BoolOption(cfg, "search_on_add", defaults.SearchOnAdd),
+		"quality_profile_id": intOption(cfg, "quality_profile_id", 0),
+		"search_on_add":      boolOption(cfg, "search_on_add", defaults.SearchOnAdd),
 		"tags":               []any{},
 	}
 	if cfg["tags"] != nil {
 		values["tags"] = cfg["tags"]
 	}
 	if media == series {
-		values["monitor"] = arr.StringOption(cfg, "monitor", defaults.Monitor)
-		values["series_type"] = arr.StringOption(cfg, "series_type", defaults.SeriesType)
-		values["season_folder"] = arr.BoolOption(cfg, "season_folder", defaults.SeasonFolder)
-		values["metadata_language"] = arr.IntOption(cfg, "metadata_language", 0)
+		values["monitor"] = stringOption(cfg, "monitor", defaults.Monitor)
+		values["series_type"] = stringOption(cfg, "series_type", defaults.SeriesType)
+		values["season_folder"] = boolOption(cfg, "season_folder", defaults.SeasonFolder)
+		values["metadata_language"] = intOption(cfg, "metadata_language", 0)
 	} else {
-		values["minimum_availability"] = arr.StringOption(cfg, "minimum_availability", defaults.MinimumAvailability)
+		values["minimum_availability"] = stringOption(cfg, "minimum_availability", defaults.MinimumAvailability)
 	}
 	if advanced && !routed {
 		for _, k := range []string{"anime_enabled", "anime_root_folder", "anime_quality_profile_id", "anime_tags"} {
@@ -261,4 +259,48 @@ func (s importServer) setRule(fields, overrides map[string]any, fallback *plugin
 		fields[overrideField(s.version, setting, s.key)] = value
 	}
 	return true
+}
+
+func boolOption(options map[string]any, key string, fallback bool) bool {
+	value, ok := options[key]
+	if !ok {
+		return fallback
+	}
+	switch typed := value.(type) {
+	case bool:
+		return typed
+	case string:
+		parsed, err := strconv.ParseBool(strings.TrimSpace(typed))
+		if err == nil {
+			return parsed
+		}
+	}
+	return fallback
+}
+
+func stringOption(options map[string]any, key, fallback string) string {
+	value, ok := options[key]
+	if !ok {
+		return fallback
+	}
+	if typed, ok := value.(string); ok && strings.TrimSpace(typed) != "" {
+		return strings.TrimSpace(typed)
+	}
+	return fallback
+}
+
+// intOption reads an integer option. Config values arrive as JSON numbers
+// (float64); admin forms may store a select's choice as its string value.
+func intOption(options map[string]any, key string, fallback int) int {
+	switch typed := options[key].(type) {
+	case float64:
+		return int(typed)
+	case int:
+		return typed
+	case string:
+		if parsed, err := strconv.Atoi(strings.TrimSpace(typed)); err == nil {
+			return parsed
+		}
+	}
+	return fallback
 }

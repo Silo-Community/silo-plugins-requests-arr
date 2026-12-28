@@ -4,15 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strconv"
 
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
 )
 
 type RootFolderResource struct {
 	Path       string `json:"path"`
-	FreeSpace  int64  `json:"freeSpace"`
-	TotalSpace int64  `json:"totalSpace"`
 	Accessible bool   `json:"accessible"`
 }
 
@@ -63,10 +60,8 @@ func PreferredMetadataLanguage(ctx context.Context, client *httpclient.Client) (
 }
 
 // ListMetadataLanguages returns the languages a Sonarr series can take its
-// metadata in, Sonarr's preferred one first, or none for Sonarr v4. The admin
-// form fills an empty choice with the first option, so a connection saved
-// without a choice keeps Sonarr's own default.
-func ListMetadataLanguages(ctx context.Context, client *httpclient.Client) ([]IntegrationLanguage, error) {
+// metadata in, Sonarr's preferred one first, or none for Sonarr v4.
+func ListMetadataLanguages(ctx context.Context, client *httpclient.Client) ([]LanguageResource, error) {
 	preferred, ok, err := PreferredMetadataLanguage(ctx, client)
 	if err != nil || !ok {
 		return nil, err
@@ -75,78 +70,38 @@ func ListMetadataLanguages(ctx context.Context, client *httpclient.Client) ([]In
 	if err := client.GetJSON(ctx, "/api/v3/language", &resources); err != nil {
 		return nil, err
 	}
-	out := make([]IntegrationLanguage, 0, len(resources))
+	out := make([]LanguageResource, 0, len(resources))
 	for _, resource := range resources {
 		// Any, Original and Unknown (ids 0 and below) are not languages a
 		// series can be in; Sonarr's own add dialog leaves them out too.
 		if resource.ID <= 0 {
 			continue
 		}
-		language := IntegrationLanguage(resource)
 		if resource.ID == preferred {
-			out = append([]IntegrationLanguage{language}, out...)
+			out = append([]LanguageResource{resource}, out...)
 		} else {
-			out = append(out, language)
+			out = append(out, resource)
 		}
 	}
 	return out, nil
 }
 
-func ListRootFolders(ctx context.Context, client *httpclient.Client) ([]IntegrationRootFolder, error) {
-	var resources []RootFolderResource
-	if err := client.GetJSON(ctx, "/api/v3/rootfolder", &resources); err != nil {
-		return nil, err
-	}
-	out := make([]IntegrationRootFolder, 0, len(resources))
-	for _, resource := range resources {
-		out = append(out, IntegrationRootFolder{
-			Path:       resource.Path,
-			FreeSpace:  resource.FreeSpace,
-			TotalSpace: resource.TotalSpace,
-			Accessible: resource.Accessible,
-		})
-	}
-	return out, nil
+func ListRootFolders(ctx context.Context, client *httpclient.Client) ([]RootFolderResource, error) {
+	var folders []RootFolderResource
+	err := client.GetJSON(ctx, "/api/v3/rootfolder", &folders)
+	return folders, err
 }
 
-func ListQualityProfiles(ctx context.Context, client *httpclient.Client) ([]IntegrationQualityProfile, error) {
-	var resources []QualityProfileResource
-	if err := client.GetJSON(ctx, "/api/v3/qualityprofile", &resources); err != nil {
-		return nil, err
-	}
-	out := make([]IntegrationQualityProfile, 0, len(resources))
-	for _, resource := range resources {
-		out = append(out, IntegrationQualityProfile{
-			ID:   resource.ID,
-			Name: resource.Name,
-		})
-	}
-	return out, nil
+func ListQualityProfiles(ctx context.Context, client *httpclient.Client) ([]QualityProfileResource, error) {
+	var profiles []QualityProfileResource
+	err := client.GetJSON(ctx, "/api/v3/qualityprofile", &profiles)
+	return profiles, err
 }
 
-func ListTags(ctx context.Context, client *httpclient.Client) ([]IntegrationTag, error) {
-	var resources []TagResource
-	if err := client.GetJSON(ctx, "/api/v3/tag", &resources); err != nil {
-		return nil, err
-	}
-	out := make([]IntegrationTag, 0, len(resources))
-	for _, resource := range resources {
-		out = append(out, IntegrationTag{
-			ID:    resource.ID,
-			Label: resource.Label,
-		})
-	}
-	return out, nil
-}
-
-// AcceptedWithoutResponse returns a FulfillmentResult marking the submission
-// as accepted by the downstream integration but with no external id captured
-// (typically a 201 with empty body when lookup recovery also fails).
-func AcceptedWithoutResponse(kind string) FulfillmentResult {
-	return FulfillmentResult{
-		IntegrationKind: kind,
-		ExternalStatus:  "accepted_without_response",
-	}
+func ListTags(ctx context.Context, client *httpclient.Client) ([]TagResource, error) {
+	var tags []TagResource
+	err := client.GetJSON(ctx, "/api/v3/tag", &tags)
+	return tags, err
 }
 
 // downloadClientConfigResource is the part of GET /api/v3/config/downloadclient
@@ -169,60 +124,8 @@ func redownloadsFailed(ctx context.Context, client *httpclient.Client) bool {
 	return config.AutoRedownloadFailed == nil || *config.AutoRedownloadFailed
 }
 
-// StatusFromQueueEvaluation translates a QueueEvaluation into the
-// FulfillmentStatus shape shared by Radarr and Sonarr clients. A failed
-// download fails the target only when the service will not search for another
-// release (redownload is false); while it searches, the target stays queued.
-func StatusFromQueueEvaluation(kind string, externalID int, evaluation QueueEvaluation, redownload bool) FulfillmentStatus {
-	status := FulfillmentStatus{
-		Status:          StatusQueued,
-		IntegrationKind: kind,
-		ExternalID:      strconv.Itoa(externalID),
-		ExternalStatus:  evaluation.ExternalStatus,
-		Message:         evaluation.Message,
-	}
-	switch evaluation.State {
-	case QueueStateDownloading:
-		status.Status = StatusDownloading
-	case QueueStateFailed:
-		if redownload {
-			status.Message += "; " + KindLabel(kind) + " is looking for another release"
-		} else {
-			status.Status = StatusFailed
-		}
-	}
-	return status
-}
-
-// statusFromQueue evaluates a target's queue items and, unless a download has
-// failed, reports how far its downloads are. Only a failed download costs a
-// further call, to ask whether the service will search for another release.
-func statusFromQueue(ctx context.Context, client *httpclient.Client, kind string, externalID int, queues []QueueResource) FulfillmentStatus {
-	evaluation := EvaluateQueue(queues)
-	if evaluation.State == QueueStateFailed {
-		return StatusFromQueueEvaluation(kind, externalID, evaluation, redownloadsFailed(ctx, client))
-	}
-	status := StatusFromQueueEvaluation(kind, externalID, evaluation, false)
-	status.Progress = EvaluateProgress(queues)
-	return status
-}
-
 // isNotFound reports whether err is a 404 from the service.
 func isNotFound(err error) bool {
 	var statusErr *httpclient.StatusError
 	return errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound
-}
-
-// removedStatus fails a target whose title the service no longer has: someone
-// deleted it there after Silo sent it, and every later check would 404 the
-// same way. Failing it lets an admin retry, which submits the title again, or
-// close the request; skipping it would leave the target queued forever.
-func removedStatus(kind string, externalID int, item string) FulfillmentStatus {
-	return FulfillmentStatus{
-		Status:          StatusFailed,
-		IntegrationKind: kind,
-		ExternalID:      strconv.Itoa(externalID),
-		ExternalStatus:  "not_found",
-		Message:         item + " no longer present in " + KindLabel(kind),
-	}
 }
